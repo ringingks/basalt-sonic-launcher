@@ -1,0 +1,28 @@
+[project]
+name = "basalt-launcher"
+version = "0.1.0"
+description = "Windows desktop launcher & manager for the Basalt local LLM inference engine (process supervision, config management, update detection & install)"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.6",
+    "jsonschema>=4.0",
+    "py-minisign>=0.21.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+packaging = ["pyinstaller>=6.0"]
+
+[project.scripts]
+basalt-launcher = "basalt_launcher.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
