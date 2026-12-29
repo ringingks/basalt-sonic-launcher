@@ -28,6 +28,10 @@
 | 13 | 退出策略 | 勾选「退出时停止 basalt」→ 托盘退出 | basalt 进程树随之终止 |
 | 14 | 单实例 | 再开一次面板 | 第二实例提示已运行并退出 |
 
+> 注：UI 运行时冒烟（tests/test_ui.py，offscreen）在缺 libGL 的 Linux 容器里自动跳过；
+> Windows 真机首次启动（上表第 1 项）即承担 UI 运行时验证。有 libGL 的环境可加跑
+> `QT_QPA_PLATFORM=offscreen python -m unittest tests.test_ui -v`。
+
 ## 记录
 
 每项记：通过 / 失败 / 现象与日志（`data/logs/` 下 basalt 启动日志 + 面板日志环导出）。

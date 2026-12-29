@@ -13,7 +13,11 @@ import unittest
 from pathlib import Path
 
 try:
-    import PySide6  # noqa: F401
+    # 必须探到 QtWidgets：无 libGL 的 Linux 容器里 import PySide6 本体成功，
+    # 但 QtWidgets 会因 libGL.so.1 缺失抛 ImportError。
+    # Must probe QtWidgets itself: bare `import PySide6` succeeds on libGL-less
+    # containers while QtWidgets raises ImportError.
+    from PySide6 import QtWidgets  # noqa: F401
     HAS_QT = True
 except ImportError:
     HAS_QT = False
