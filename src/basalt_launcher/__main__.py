@@ -1,11 +1,19 @@
-"""入口占位：M1 将接入 PySide6 托盘应用（QSystemTrayIcon + 主窗口）。
-Entry point placeholder: M1 wires up the PySide6 tray app (QSystemTrayIcon + main window)."""
+"""入口：python -m basalt_launcher → 托盘应用（PySide6 惰性导入）。
+Entry: python -m basalt_launcher launches the tray app (PySide6 imported lazily)."""
+
+from __future__ import annotations
+
+import sys
 
 
 def main() -> int:
-    print("basalt-launcher: 骨架已就位，UI 尚未接入（见 docs/feasibility-report.md 第 9 节）。")
-    print("basalt-launcher: skeleton is in place; UI not wired yet (see feasibility report section 9).")
-    return 0
+    try:
+        from .ui.app import run
+    except ImportError as exc:
+        print("basalt-launcher 需要 PySide6：pip install -e . / PySide6 is required", file=sys.stderr)
+        print(str(exc), file=sys.stderr)
+        return 1
+    return run()
 
 
 if __name__ == "__main__":
