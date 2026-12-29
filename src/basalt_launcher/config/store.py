@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..core.appstate import AppState
+from ..core.paths import package_data_dir
 
 HISTORY_KEEP = 20
 
@@ -182,7 +183,7 @@ class ConfigStore:
         problems: list[str] = []
         try:
             import jsonschema
-            schema_path = Path(__file__).parent.parent / "data" / "basalt_config.schema.json"
+            schema_path = package_data_dir() / "basalt_config.schema.json"
             if schema_path.exists():
                 schema = json.loads(schema_path.read_text(encoding="utf-8"))
                 validator = jsonschema.validators.validator_for(schema)(schema)

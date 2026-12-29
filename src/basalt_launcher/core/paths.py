@@ -44,3 +44,17 @@ class BasaltLayout:
         """某发布 tag（如 v0.11.0）的安装目录。Install dir for a release tag."""
         return self.versions / tag
 
+
+def package_data_dir() -> Path:
+    """
+    包内数据目录（flags.toml、schema 快照）：冻结环境优先 sys._MEIPASS
+    （PyInstaller 把 --add-data 解包到那里），开发态用 __file__ 相对路径。
+    Bundled data dir (flags.toml, schema snapshot): prefer sys._MEIPASS when
+    frozen (PyInstaller unpacks --add-data there); fall back to __file__.
+    """
+    import sys
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass) / "basalt_launcher" / "data"
+    return Path(__file__).parent.parent / "data"
+

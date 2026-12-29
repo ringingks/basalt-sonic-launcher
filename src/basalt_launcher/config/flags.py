@@ -16,6 +16,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ..core.paths import package_data_dir
+
 # scope 决定配置键落点：server=server{} 块；entry/model-entry=models[] 条目；
 # command-line=只能命令行。scope decides where a key lives in the config file.
 SCOPES = ("server", "entry", "model-entry", "command-line")
@@ -107,7 +109,7 @@ class FlagIndex:
 
     @classmethod
     def bundled(cls) -> "FlagIndex":
-        text = (Path(__file__).parent.parent / "data" / "flags.toml").read_text(encoding="utf-8")
+        text = (package_data_dir() / "flags.toml").read_text(encoding="utf-8")
         return cls(parse_flags_toml(text), "bundled")
 
     @classmethod
