@@ -22,6 +22,25 @@ JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JOBOBJECT_BASIC_LIMIT_INFORMATION_CLASS = 2
 
 
+def _kernel32():
+    """配置好原型的 kernel32；HANDLE 在 64 位下是指针宽度，必须显式声明。
+    Configured kernel32; HANDLE is pointer-sized on 64-bit and must be typed."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                            ctypes.c_void_p, wintypes.DWORD]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
 @dataclass
 class ProcessHandle:
     pid: int
@@ -89,7 +108,7 @@ class ProcessTreeManager:
                     ("SchedulingClass", wintypes.ULONG),
                 ]
 
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = _kernel32()
             job = kernel32.CreateJobObjectW(None, None)
             if not job:
                 return None
@@ -102,17 +121,17 @@ class ProcessTreeManager:
             if not ok:
                 kernel32.CloseHandle(job)
                 return None
-            return job
+            return int(job)
         except Exception:  # noqa: BLE001 - 非 Windows 或 API 异常都走兜底
             return None
 
     def _assign(self, job: int, popen: subprocess.Popen) -> bool:
         try:
-            import ctypes
             handle = getattr(popen, "_handle", None)
             if not handle:
                 return False
-            return bool(ctypes.windll.kernel32.AssignProcessToJobObject(job, handle))
+            handle = int(handle)
+            return bool(_kernel32().AssignProcessToJobObject(job, handle))
         except Exception:  # noqa: BLE001
             return False
 
@@ -144,8 +163,7 @@ class ProcessTreeManager:
 
     def _close_job(self, handle: ProcessHandle) -> None:
         try:
-            import ctypes
-            ctypes.windll.kernel32.CloseHandle(handle.job_handle)
+            _kernel32().CloseHandle(handle.job_handle)
         except Exception:  # noqa: BLE001
             pass
         finally:
@@ -169,4 +187,3 @@ class ProcessTreeManager:
             os.killpg(pgid, sig)
         except (ProcessLookupError, PermissionError):
             pass
-

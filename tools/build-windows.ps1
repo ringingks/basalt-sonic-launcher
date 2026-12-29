@@ -14,8 +14,7 @@ if ($wheels -and (Test-Path $wheels)) {
   Write-Host "检测到本地 wheels，离线安装 / offline wheels detected: $wheels"
 }
 .\.venv\Scripts\python.exe -m pip install @offlineArgs -e . pyinstaller
-.\.venv\Scripts\pyinstaller --noconfirm --windowed --name basalt-launcher
-  --collect-all PySide6
-  --add-data "src/basalt_launcher/data;basalt_launcher/data"
-  src\basalt_launcher\__main__.py
+# 用仓库内的 spec 统一打包参数（onedir + PySide6 资源收集）。
+# Use the checked-in spec so packaging options stay in one place.
+.\.venv\Scripts\pyinstaller.exe --noconfirm --clean basalt-launcher.spec
 Write-Host "dist/basalt-launcher/ 生成完毕 / build done"

@@ -33,11 +33,19 @@ python -m basalt_launcher          # 托盘应用（Qt offscreen 也可冒烟）
 .venv/bin/python -m unittest discover -s tests   # 测试
 ```
 
-Windows 打包见 `tools/build-windows.ps1`（PyInstaller 不能跨平台编译，最终 exe 在 Windows 上构建）。
+## Windows 可执行包
+
+发布包为 `basalt-launcher.exe` 加 `_internal/` 目录（PyInstaller onedir），双击 exe 即可运行。
+
+- 首次运行建目录：`%LOCALAPPDATA%\basalt\{versions,config,models,data}`；面板设置存 `%APPDATA%\basalt-launcher\settings.json`。
+- 主窗口关闭后留在系统托盘；右键托盘图标可重新打开或退出（「设置」里可勾选退出时同时停止 basalt）。
+- 打包：在 Windows + Python 3.12 上运行 `tools\build-windows.ps1`（`pyinstaller` 的 spec 为 `basalt-launcher.spec`）；离线构建把 wheels 放在 `tools\wheels\` 或传 `-WheelsDir`。
+- **PySide6 必须 < 6.10**：6.10+ 的 Windows wheel 缺 `icuuc.dll`，`import QtCore` 会直接失败；项目已锁定 `>=6.6,<6.10`，当前使用 6.8.3。
 
 ## 验证状态
 
-- 本机（Linux，Python 3.12）：unittest 全量通过；含 basalt 桩端到端（启停/配置/更新/回滚）与真实 v0.11.0 release.json+minisig 验签。
+- 本机（Linux，Python 3.12）：unittest 53 项全量通过；含 basalt 桩端到端（启停/配置/更新/回滚）、UI offscreen 冒烟与真实 v0.11.0 release.json+minisig 验签。
+- Windows 冻结包（Wine 9 交叉构建）：`basalt-launcher.exe --selftest` 全部通过；offscreen 启动冒烟通过（进程稳定存活并建好目录布局）。
 - 待真机（Windows）：`docs/m0-checklist.md` 14 项——进程树 Job Object 语义、0xC0000135 预检、真实下载与安装、托盘交互、每日检测。
 
 ## 许可

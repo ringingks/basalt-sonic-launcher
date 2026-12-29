@@ -18,8 +18,18 @@ def _say(line: str, log_file: Path | None = None) -> None:
     """打印一行；--windowed 下 stdout 可能为 None，则只写日志文件。
     Print one line; fall back to the log file when stdout is None (windowed)."""
     if sys.stdout is not None:
-        print(line)
-        sys.stdout.flush()
+        try:
+            print(line)
+            sys.stdout.flush()
+        except Exception:
+            # 旧版 Windows 控制台代码页可能无法编码中文：自检不应因此失败。
+            # Legacy Windows consoles may not encode CJK text; selftest must not fail.
+            try:
+                enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+                print(line.encode(enc, errors="replace").decode(enc, errors="replace"))
+                sys.stdout.flush()
+            except Exception:
+                pass
     if log_file is not None:
         try:
             with open(log_file, "a", encoding="utf-8") as fh:
@@ -127,7 +137,9 @@ def main(argv: list[str] | None = None) -> int:
     if "--selftest" in argv:
         return selftest()
     try:
-        from .ui.app import run
+        # 绝对导入：PyInstaller 把入口脚本当顶层 __main__ 运行，相对导入会失败。
+        # Absolute import: PyInstaller runs the entry script as top-level __main__.
+        from basalt_launcher.ui.app import run
     except ImportError as exc:
         print("basalt-launcher 需要 PySide6：pip install -e . / PySide6 is required", file=sys.stderr)
         print(str(exc), file=sys.stderr)

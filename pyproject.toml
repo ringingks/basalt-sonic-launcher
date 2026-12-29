@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Windows desktop launcher & manager for the Basalt local LLM inference engine (process supervision, config management, update detection & install)"
 requires-python = ">=3.11"
 dependencies = [
-    "PySide6-Essentials>=6.6",
+    # PySide6 6.10+ Windows wheel 缺 icuuc.dll 导致 QtCore 无法导入，锁在 6.8 LTS。
+    # PySide6 6.10+ Windows wheels omit icuuc.dll and fail to import QtCore; pin 6.8 LTS.
+    "PySide6-Essentials>=6.6,<6.10",
     "jsonschema>=4.0",
     "py-minisign>=0.21.1",
 ]
@@ -28,4 +30,3 @@ basalt_launcher = ["data/*.toml", "data/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-

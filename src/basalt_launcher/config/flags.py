@@ -139,6 +139,21 @@ class FlagIndex:
     def keys_of_scope(self, section: str, scopes: tuple[str, ...]) -> list[str]:
         return [e.name for e in self.entries(section) if e.scope in scopes]
 
+    def configurable_engine_keys(self) -> list[str]:
+        """engine 块可写键：位于 schema 的 engineFlags 内，且非 by_hand / hidden。
+        Keys editable in the config engine block: declared in the schema's
+        engineFlags and not marked by_hand / hidden."""
+        import json
+        try:
+            schema = json.loads(
+                (package_data_dir() / "basalt_config.schema.json").read_text(encoding="utf-8"))
+            allowed = set((schema.get("$defs", {}).get("engineFlags", {})
+                           .get("properties", {}) or {}).keys())
+        except (OSError, ValueError):
+            allowed = set()
+        return [e.name for e in self.entries("engine")
+                if e.name in allowed and not e.by_hand and not e.hidden]
+
     def field_meta(self, section: str, name: str) -> FieldMeta | None:
         e = self.entry(section, name)
         if e is None:
@@ -181,4 +196,3 @@ def _field_meta(e: FlagEntry) -> FieldMeta:
 @lru_cache(maxsize=4)
 def bundled_index() -> FlagIndex:
     return FlagIndex.bundled()
-

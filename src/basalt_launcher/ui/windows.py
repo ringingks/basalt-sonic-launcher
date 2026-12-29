@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QIntValidator
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QInputDialog, QIntValidator,
+    QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QInputDialog,
     QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -272,6 +272,7 @@ class ConfigPanel(QWidget):
         self._index = index
         self._ctrl = ctrl
         self._server_widgets: dict[str, QWidget] = {}
+        self._engine_widgets: dict[str, QWidget] = {}
         self._entry_widgets: dict[str, QWidget] = {}
         self._entry_group: QWidget | None = None
         self._data: dict = {}
@@ -335,6 +336,7 @@ class ConfigPanel(QWidget):
         if self._model_list.count() > 0:
             self._model_list.setCurrentRow(0)
         self._rebuild_server_form(data.get("server") or {})
+        self._rebuild_engine_form(data.get("engine") or {})
         self._rebuild_entry_form()
         self._status_label.setText("已加载 / loaded: " + str(self._store.path))
 
@@ -397,6 +399,24 @@ class ConfigPanel(QWidget):
         self._form_layout.addWidget(group)
         self._form_layout.addStretch(1)
 
+    def _rebuild_engine_form(self, engine_data: dict) -> None:
+        """engine 块表单：max-context / kv / 显存等全局引擎参数。
+        Engine-block form: global engine parameters such as max-context / kv / VRAM."""
+        keys = self._index.configurable_engine_keys()
+        if not keys:
+            return
+        group = QGroupBox("engine 块 / engine block（对所有模型生效 / applies to all models）")
+        form = QFormLayout(group)
+        for name in keys:
+            fm = self._index.field_meta("engine", name)
+            if fm is None:
+                continue
+            widget = self._make_widget(fm, engine_data.get(name))
+            form.addRow(fm.label, widget)
+            self._engine_widgets[name] = widget
+        insert_at = max(self._form_layout.count() - 1, 0)
+        self._form_layout.insertWidget(insert_at, group)
+
     def _rebuild_entry_form(self) -> None:
         if self._entry_group is not None:
             idx = self._form_layout.indexOf(self._entry_group)
@@ -428,6 +448,7 @@ class ConfigPanel(QWidget):
             if widget is not None:
                 widget.deleteLater()
         self._server_widgets = {}
+        self._engine_widgets = {}
         self._entry_group = None
 
     # ---- 模型增删 / model add & remove ----
@@ -465,6 +486,8 @@ class ConfigPanel(QWidget):
     def save(self) -> None:
         data = self._store.load()
         data["server"] = self._collect(self._server_widgets)
+        if self._engine_widgets:
+            data["engine"] = self._collect(self._engine_widgets)
         row = self._model_list.currentRow()
         models = data.get("models") or []
         if 0 <= row < len(models) and isinstance(models[row], dict):
@@ -547,6 +570,14 @@ class UpdatePanel(QWidget):
 
     def _check_task(self, worker):
         info = fetch_latest_release()
+        installed = self._ctrl.installed_tag
+        try:
+            newer = parse_version(info.tag) > parse_version(installed or "v0.0.0")
+        except ValueError:
+            newer = info.tag != installed
+        if not newer:
+            # 已是最新：不下载整包，直接返回。Up to date: skip downloading the whole asset.
+            return {"info": info, "asset": None, "dest": None}
         base = "https://github.com/jesdga95/basalt/releases/download/" + info.tag + "/"
         worker.progress.emit(5)
         manifest_bytes = _http_get_bytes(base + "release.json")
@@ -575,14 +606,9 @@ class UpdatePanel(QWidget):
         self._progress.hide()
         self._btn_check.setEnabled(True)
         info = result["info"]
-        installed = self._ctrl.installed_tag
         self._latest_label.setText("最新 stable / latest: " + info.tag + "（" + info.published_at[:10] + "）")
         self._summary_label.setText(info.summary)
-        newer = False
-        try:
-            newer = parse_version(info.tag) > parse_version(installed or "v0.0.0")
-        except ValueError:
-            newer = info.tag != installed
+        newer = result.get("asset") is not None
         if newer:
             self._pending = result
             self._btn_install.setEnabled(True)
@@ -711,4 +737,3 @@ class MainWindow(QWidget):
         root = QVBoxLayout(self)
         root.addWidget(tabs)
         bridge.event.connect(self.status_panel.apply_event)
-

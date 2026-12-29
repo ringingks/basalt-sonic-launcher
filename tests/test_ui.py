@@ -66,11 +66,12 @@ class UiSmokeTest(unittest.TestCase):
         data["models"] = [{"model": "m.basalt", "alias": "m"}]
         self.store.save(data, reason="ui-test")
         settings = AppSettings(root / "settings.json")
+        self.bridge = CoreBridge()
         self.ctrl = BasaltController(
             layout, self.app_state, port=18097, poll_interval=0.2,
             startup_timeout=15, extra_env=env,
+            on_event=self.bridge.event.emit,
         )
-        self.bridge = CoreBridge()
         self.window = MainWindow(layout, self.store, self.index, self.ctrl,
                                  self.app_state, settings, None, self.bridge,
                                  UpdateSchedule(self.app_state))
@@ -97,6 +98,13 @@ class UiSmokeTest(unittest.TestCase):
         config = self.window.config_panel
         # 服务器表单应已按 flags 元数据生成出控件。Server form built from metadata.
         self.assertGreater(config._form_layout.count(), 0)
+
+    def test_engine_block_form_roundtrip(self):
+        config = self.window.config_panel
+        self.assertIn("max-context", config._engine_widgets)
+        config._engine_widgets["max-context"].setText("16384")
+        config.save()
+        self.assertEqual(self.store.load().get("engine", {}).get("max-context"), 16384)
 
     def test_state_events_reach_ui(self):
         self.window.show()
