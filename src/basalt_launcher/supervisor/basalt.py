@@ -120,9 +120,10 @@ class BasaltController:
         exe = self.exe_path()
         if exe is None:
             raise ControllerError("未安装版本或版本目录缺少可执行文件 / no installed version")
-        if not self.layout.config_file.exists():
-            raise ControllerError("配置文件不存在 / config file missing: " + str(self.layout.config_file))
-        cmd = [str(exe), "serve", "--config", str(self.layout.config_file)]
+        config = self.layout.resolve_config_file()
+        if not config.exists():
+            raise ControllerError("配置文件不存在 / config file missing: " + str(config))
+        cmd = [str(exe), "serve", "--config", str(config)]
         if self.layout.api_key_file.exists():
             cmd += ["--api-key-file", str(self.layout.api_key_file)]
         env = dict(os.environ)
@@ -234,5 +235,5 @@ class BasaltController:
         return self._run_tool(["doctor"], timeout)
 
     def config_check(self, config_path: Path | None = None, timeout: float = 60.0) -> ToolResult:
-        path = config_path or self.layout.config_file
+        path = config_path or self.layout.resolve_config_file()
         return self._run_tool(["config", "check", str(path)], timeout)

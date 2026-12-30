@@ -187,6 +187,19 @@ def run() -> int:
     icon = _app_icon()
     app.setWindowIcon(icon)
 
+    # 单实例双保险：文件级互斥锁（QLocalServer 管道在个别环境会失效）。
+    # Single-instance belt-and-braces: file mutex (QLocalServer can fail).
+    from basalt_launcher.core.single_instance import SingleInstanceLock
+    file_lock = SingleInstanceLock(settings.path.parent / "launcher.lock")
+    if not file_lock.acquire():
+        QMessageBox.warning(
+            None, "启动器已在运行 / already running",
+            "检测到另一个 basalt-launcher 实例正在运行，本窗口即将退出。 / "
+            "Another basalt-launcher instance is running; this window will exit.",
+        )
+        return 0
+    app.aboutToQuit.connect(file_lock.release)
+
     # 单实例：已有实例在监听则直接退出（避免双托盘与端口争用）。
     # 目录切换后的自动重启会带重试标记，等旧进程释放锁。
     # Single instance: exit when another instance already listens; a relaunch
@@ -200,7 +213,14 @@ def run() -> int:
         if lock.listen(lock_name):
             break
         if attempt == attempts - 1:
+            # 冻结包 windowed 模式丢 stderr：必须弹窗，否则用户毫无感知。
+            # Windowed frozen builds discard stderr: a dialog is mandatory.
             print("basalt-launcher 已在运行 / already running", file=sys.stderr)
+            QMessageBox.warning(
+                None, "启动器已在运行 / already running",
+                "检测到另一个 basalt-launcher 实例正在监听，本窗口即将退出。 / "
+                "Another basalt-launcher instance is listening; this window will exit.",
+            )
             return 0
         time.sleep(0.1)
     app.aboutToQuit.connect(lambda: QLocalServer.removeServer(lock_name))

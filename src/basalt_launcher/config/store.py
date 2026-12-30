@@ -93,7 +93,7 @@ class ConfigStore:
 
     @property
     def path(self) -> Path:
-        return self.layout.config_file
+        return self.layout.resolve_config_file()
 
     @property
     def history_dir(self) -> Path:
@@ -239,4 +239,3 @@ class ConfigStore:
         if started is None:
             return False
         return self.file_hash() != started
-

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout,
     QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
     QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
-    QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSpinBox, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
@@ -295,6 +295,12 @@ class StatusPanel(QWidget):
         self._btn_start.setEnabled(state == ServerState.STOPPED)
         self._btn_stop.setEnabled(state in (ServerState.STARTING, ServerState.RUNNING))
         self._btn_restart.setEnabled(state in (ServerState.STARTING, ServerState.RUNNING))
+        if state == ServerState.FAILED:
+            self._btn_start.setToolTip(
+                "当前为 FAILED：先看「检查输出」与数据目录日志，处理后再启动 / "
+                "state is failed: inspect the output panel and logs before starting")
+        else:
+            self._btn_start.setToolTip("")
         running = state in (ServerState.STARTING, ServerState.RUNNING)
         self._btn_doctor.setEnabled(not running)
         self._btn_check.setEnabled(not running)
@@ -342,10 +348,25 @@ class StatusPanel(QWidget):
 
     def _start(self) -> None:
         self._ctrl.port = self._config_port()
+        if self._ctrl.installed_tag is None:
+            # 未安装版本时给可操作指引，而不是只丢一句错误。
+            # Actionable guidance when no version is installed.
+            QMessageBox.information(
+                self, "无法启动 / cannot start",
+                "还没有安装任何 basalt 版本，没有可执行文件可拉起。\n"
+                "安装：到「更新」页点安装；若已手动解压 basalt：\n"
+                "放到 versions/<版本tag>/bin/（Windows 为 basalt.exe）。")
+            return
         try:
             self._ctrl.start()
         except ControllerError as exc:
             QMessageBox.warning(self, "无法启动 / cannot start", str(exc))
+        except Exception as exc:  # noqa: BLE001 - 冻结包 windowed 丢 stderr，任何异常都要可见
+            # Windowed frozen builds drop stderr: never fail silently.
+            self._output.appendPlainText("启动异常 / start error: " + repr(exc))
+            QMessageBox.critical(
+                self, "无法启动 / cannot start",
+                "未处理异常 / unhandled exception: " + type(exc).__name__ + ": " + str(exc))
         self.refresh_buttons()
 
     def _stop(self) -> None:
@@ -400,6 +421,13 @@ def _coerce(text: str):
     return text
 
 
+# 简视字段清单：默认只展示最常用的键；其余隐藏但保存时仍保留原值。
+# Simple-view keys: only these show by default; hidden keys keep values on save.
+SIMPLE_SERVER = {"port"}
+SIMPLE_ENTRY = {"model", "alias", "max-running"}
+SIMPLE_ENGINE = {"max-context"}
+
+
 class ConfigPanel(QWidget):
     """
     配置面板：models[] 列表 + server/engine/entry 字段表单；保存走 ConfigStore
@@ -428,25 +456,32 @@ class ConfigPanel(QWidget):
         self._drift_banner.setWordWrap(True)
         self._drift_banner.hide()
         root.addWidget(self._drift_banner)
-        body = QHBoxLayout()
-        body.setSpacing(14)
+        self._path_label = QLabel("")
+        self._path_label.setObjectName("statusText")
+        self._path_label.setWordWrap(True)
+        root.addWidget(self._path_label)
+        # 双页签：模型列表与字段表单分开，避免横向挤压导致按钮截字。
+        # Two tabs: models list and field forms separated; avoids cramped truncation.
+        tabs = QTabWidget()
         left_card, left_layout = _card(
-            "模型列表 / Models", "选中一个条目后在右侧编辑字段。"
+            "模型列表 / Models", "选中一个条目后管理下方按钮；条目字段在「配置字段」页签编辑。"
         )
-        left_card.setFixedWidth(250)
         self._model_list = QListWidget()
         left_layout.addWidget(self._model_list, 1)
         row = QHBoxLayout()
         row.setSpacing(8)
         btn_add = QPushButton("添加 / Add")
         btn_remove = QPushButton("移除 / Remove")
+        btn_add_manual = QPushButton("手填 / manual")
+        btn_add_manual.setObjectName("ghostButton")
         row.addWidget(btn_add)
         row.addWidget(btn_remove)
+        row.addWidget(btn_add_manual)
         left_layout.addLayout(row)
-        body.addWidget(left_card)
+        tabs.addTab(left_card, "模型列表 / Models")
         right_card, right_layout = _card(
             "配置字段 / Fields",
-            "server{}、engine{} 与 models[] 条目的字段来自 flags.toml 元数据。",
+            "server{}、engine{} 与 models[] 条目的字段来自 flags.toml 元数据。默认简视常用字段，底部可展开。",
         )
         self._form_scroll = QScrollArea()
         self._form_scroll.setWidgetResizable(True)
@@ -458,14 +493,21 @@ class ConfigPanel(QWidget):
         self._form_layout.setSpacing(12)
         self._form_scroll.setWidget(self._form_host)
         right_layout.addWidget(self._form_scroll, 1)
-        body.addWidget(right_card, 1)
-        root.addLayout(body, 1)
+        tabs.addTab(right_card, "配置字段 / Fields")
+        root.addWidget(tabs, 1)
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
         self._status_label = QLabel("")
         self._status_label.setObjectName("statusText")
         self._status_label.setWordWrap(True)
         bottom.addWidget(self._status_label, 1)
+        self._simple = True
+        btn_mode = QPushButton("显示全部字段 / show all")
+        btn_mode.setObjectName("ghostButton")
+        btn_mode.setCheckable(True)
+        btn_mode.setToolTip("勾选展开 flags.toml 全部字段；默认简视 / expand every field; simple by default")
+        btn_mode.toggled.connect(self._set_simple_mode)
+        bottom.addWidget(btn_mode)
         btn_reload = QPushButton("重新加载 / Reload")
         btn_reload.setObjectName("ghostButton")
         btn_save = QPushButton("保存 / Save")
@@ -474,6 +516,7 @@ class ConfigPanel(QWidget):
         bottom.addWidget(btn_save)
         root.addLayout(bottom)
         btn_add.clicked.connect(self._add_model)
+        btn_add_manual.clicked.connect(self._add_model_manual)
         btn_remove.clicked.connect(self._remove_model)
         btn_reload.clicked.connect(self.reload)
         btn_save.clicked.connect(self.save)
@@ -508,6 +551,7 @@ class ConfigPanel(QWidget):
         self._rebuild_engine_form(data.get("engine") or {})
         self._rebuild_entry_form()
         self._status_label.setText("已加载 / loaded: " + str(self._store.path))
+        self._path_label.setText("引用配置 / using: " + str(self._store.path))
 
     def _make_widget(self, fm, current):
         kind = fm.kind
@@ -529,6 +573,22 @@ class ConfigPanel(QWidget):
             if current is not None:
                 edit.setText(str(current))
             widget = edit
+        elif kind == "path":
+            edit = QLineEdit()
+            edit.setPlaceholderText("" if fm.default is None else str(fm.default))
+            if current is not None:
+                edit.setText(str(current))
+            browse = QPushButton("…")
+            browse.setFixedWidth(28)
+            browse.setToolTip("浏览选择文件 / browse for file")
+            browse.clicked.connect(lambda _=False, e=edit: self._browse_path(e))
+            holder = QWidget()
+            hbox = QHBoxLayout(holder)
+            hbox.setContentsMargins(0, 0, 0, 0)
+            hbox.setSpacing(4)
+            hbox.addWidget(edit, 1)
+            hbox.addWidget(browse)
+            widget = holder
         else:
             edit = QLineEdit()
             edit.setPlaceholderText("" if fm.default is None else str(fm.default))
@@ -549,7 +609,8 @@ class ConfigPanel(QWidget):
             elif isinstance(widget, QComboBox):
                 out[name] = widget.currentText()
             else:
-                text = widget.text().strip()
+                edit = widget if isinstance(widget, QLineEdit) else widget.findChild(QLineEdit)
+                text = edit.text().strip() if edit is not None else ""
                 if text:
                     out[name] = _coerce(text)
         return out
@@ -564,8 +625,10 @@ class ConfigPanel(QWidget):
             if fm is None:
                 continue
             widget = self._make_widget(fm, server_data.get(name))
-            form.addRow(fm.label, widget)
             self._server_widgets[name] = widget
+            if self._simple and name not in SIMPLE_SERVER:
+                continue
+            form.addRow(fm.label, widget)
         self._form_layout.addWidget(group)
         self._form_layout.addStretch(1)
 
@@ -583,8 +646,10 @@ class ConfigPanel(QWidget):
             if fm is None:
                 continue
             widget = self._make_widget(fm, engine_data.get(name))
-            form.addRow(fm.label, widget)
             self._engine_widgets[name] = widget
+            if self._simple and name not in SIMPLE_ENGINE:
+                continue
+            form.addRow(fm.label, widget)
         insert_at = max(self._form_layout.count() - 1, 0)
         self._form_layout.insertWidget(insert_at, group)
 
@@ -608,8 +673,10 @@ class ConfigPanel(QWidget):
             if fm is None:
                 continue
             widget = self._make_widget(fm, entry_data.get(name))
-            form.addRow(fm.label, widget)
             self._entry_widgets[name] = widget
+            if self._simple and name not in SIMPLE_ENTRY:
+                continue
+            form.addRow(fm.label, widget)
         insert_at = max(self._form_layout.count() - 1, 0)
         self._form_layout.insertWidget(insert_at, group)
         self._entry_group = group
@@ -628,12 +695,29 @@ class ConfigPanel(QWidget):
     # ---- 模型增删 / model add & remove ----
 
     def _add_model(self) -> None:
+        """添加模型：文件选择器自动填路径，别名默认取文件名。
+        Add a model: the file picker fills the path; alias defaults to the file stem."""
+        start = str(self._store.layout.models_dir)
+        path, _sel = QFileDialog.getOpenFileName(
+            self, "选择模型文件 / choose model file", start,
+            "模型文件 / model files (*.basalt *.gguf *.safetensors *.bin);;所有文件 / all files (*)")
+        if not path:
+            return
+        self._finish_add_model(path)
+
+    def _add_model_manual(self) -> None:
+        """手填路径兜底（老流程）。Manual path entry fallback (legacy flow)."""
         path, ok = QInputDialog.getText(self, "添加模型 / add model",
                                         ".basalt 文件路径 / path to .basalt file:")
         if not ok or not path.strip():
             return
+        self._finish_add_model(path.strip())
+
+    def _finish_add_model(self, path: str) -> None:
+        stem = Path(path).stem
         alias, ok2 = QInputDialog.getText(self, "添加模型 / add model",
-                                          "别名（可留空）/ alias (may be empty):")
+                                          "别名（可留空）/ alias (may be empty):",
+                                          QLineEdit.Normal, stem)
         if not ok2:
             return
         entry: dict = {"model": path.strip()}
@@ -643,6 +727,14 @@ class ConfigPanel(QWidget):
         data.setdefault("models", []).append(entry)
         self._store.save(data, reason="add model")
         self.reload()
+
+    def _browse_path(self, edit: QLineEdit) -> None:
+        """路径字段旁的「…」按钮：选文件写回输入框。
+        The "..." button beside a path field: pick a file and write it into the edit."""
+        path, _sel = QFileDialog.getOpenFileName(self, "选择文件 / choose file", "",
+                                                 "所有文件 / all files (*)")
+        if path:
+            edit.setText(path)
 
     def _remove_model(self) -> None:
         row = self._model_list.currentRow()
@@ -677,6 +769,16 @@ class ConfigPanel(QWidget):
             text += "。basalt 正在运行：重启后生效 / restart basalt to apply"
         self._status_label.setText(text)
         self._refresh_drift()
+
+    def _set_simple_mode(self, show_all: bool) -> None:
+        """简视 ↔ 全量切换：重建三块表单；隐藏字段仍保留取值，保存不丢数据。
+        Toggle simple ↔ full view: rebuild the three forms; hidden fields keep their
+        values so saving never drops them."""
+        self._simple = not show_all
+        data = self._data or {}
+        self._rebuild_server_form(data.get("server") or {})
+        self._rebuild_engine_form(data.get("engine") or {})
+        self._rebuild_entry_form()
 
     def _refresh_drift(self) -> None:
         try:

@@ -44,6 +44,19 @@ class BasaltLayout:
         """某发布 tag（如 v0.11.0）的安装目录。Install dir for a release tag."""
         return self.versions / tag
 
+    def resolve_config_file(self) -> Path:
+        """配置文件解析：优先 config/basalt_config.json；不存在但主目录根部有
+        basalt_config.json（basalt 的默认落点）时用后者；都没有则返回 config/ 路径
+        作为待创建位置。Resolve the config path: prefer config/basalt_config.json;
+        fall back to a root-level basalt_config.json (basalt default location);
+        else return the config/ path as the place to create one."""
+        if self.config_file.exists():
+            return self.config_file
+        legacy = self.root / "basalt_config.json"
+        if legacy.exists():
+            return legacy
+        return self.config_file
+
 
 def package_data_dir() -> Path:
     """
@@ -57,4 +70,3 @@ def package_data_dir() -> Path:
     if meipass:
         return Path(meipass) / "basalt_launcher" / "data"
     return Path(__file__).parent.parent / "data"
-

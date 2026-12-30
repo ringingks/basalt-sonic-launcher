@@ -96,6 +96,39 @@ class ConfigStoreTest(unittest.TestCase):
         self.assertTrue(res.comments_dropped)
 
 
+class ResolveConfigFileTest(unittest.TestCase):
+    """配置文件回退解析：config/ 优先，主目录根部 basalt_config.json 兜底。
+    Config resolution: config/ wins; a root-level basalt_config.json is the fallback."""
+
+    def test_prefers_config_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = BasaltLayout.standard(tmp)
+            layout.config_dir.mkdir()
+            layout.config_file.write_text("{}", encoding="utf-8")
+            (layout.root / "basalt_config.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(layout.resolve_config_file(), layout.config_file)
+
+    def test_falls_back_to_root_level(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = BasaltLayout.standard(tmp)
+            (layout.root / "basalt_config.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(layout.resolve_config_file(), layout.root / "basalt_config.json")
+
+    def test_default_when_neither_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = BasaltLayout.standard(tmp)
+            self.assertEqual(layout.resolve_config_file(), layout.config_file)
+
+    def test_store_uses_resolved_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = BasaltLayout.standard(tmp)
+            (layout.root / "basalt_config.json").write_text(
+                json.dumps(default_config()), encoding="utf-8")
+            state = AppState(layout.data_dir)
+            store = ConfigStore(layout, state)
+            self.assertEqual(store.path, layout.root / "basalt_config.json")
+            self.assertEqual(store.load()["version"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
-

@@ -95,7 +95,8 @@ class Installer:
             exe = self._staged_exe(staging)
             if exe is None:
                 raise InstallError("解压后找不到可执行文件 / no executable after extract")
-            check = self._run_staged(staging, ["config", "check", str(self.layout.config_file)])
+            check = self._run_staged(
+                staging, ["config", "check", str(self.layout.resolve_config_file())])
             if check != 0:
                 raise InstallError("新版 config check 未通过 / config check failed (exit " + str(check) + ")")
             doctor = self._run_staged(staging, ["doctor"])
@@ -145,4 +146,3 @@ class Installer:
             return proc.returncode
         except (subprocess.TimeoutExpired, OSError):
             return None
-
