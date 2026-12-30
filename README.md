@@ -9,7 +9,7 @@ A Windows desktop management panel for the Basalt inference engine (single machi
 - **启动参数配置**：基于 basalt `data/flags.toml` 与 `basalt_config.schema.json` 元数据生成表单；保存即校验（jsonschema + 可选 `basalt config check`）；备份 `.prev.json`、历史快照、运行漂移提示；带 `//` 注释的配置可加载（保存时提示注释会被剥离）。
 - **目录可选**：basalt 数据目录可在首次启动时选择，也可在「设置」页随时更改；默认是启动器同级的 `basalt` 目录。更改目录支持复制现有数据（校验文件数/字节数，旧目录保留）或只切换到空目录；目标已有 basalt 数据时可接管；切换后自动重启启动器。
 - **更新**：每日首次启动自动检测 stable 发布（GitHub Releases）→ 自动下载（断点续传、sha256 校验）→ minisign 验签（公钥钉死）→ **手动一键安装**（停服→解压→config check→doctor→切换；失败自动回滚）。安装触发永远手动。
-- **界面**：左侧导航栏 + 卡片内容区，深色/浅色主题可切换（默认深色，主题选择持久化）；视觉风格参考 ComfyUI-Mie-Package-Launcher。
+- **界面**：左侧导航栏 + 卡片内容区，深色/浅色主题可切换（默认深色，主题选择持久化）。
 - 不做监控面板、不做多机、不做远程——basalt 自带 console 覆盖这些。
 
 ## 目录
