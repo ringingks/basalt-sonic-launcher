@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import threading
 import urllib.request
 from pathlib import Path
@@ -24,6 +25,12 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import ConfigStore, FlagIndex
 from ..core import AppState, BasaltLayout, LogRing, RootError, RootSwitchCancelled
+from ..core.metrics import (
+    dir_size_bytes,
+    disk_free_total_gb,
+    process_rss_mb,
+    process_vram_mb,
+)
 from ..core.rootdir import (
     check_disk_space, copy_root_data, ensure_writable_dir, format_bytes,
     portable_default_root, root_kind, validate_root_target,
@@ -165,12 +172,14 @@ def _repolish(widget: QWidget) -> None:
     widget.update()
 
 
+# 五档状态色（与 theme.py heroCard QSS 同源同步；渐变见 QSS）。
+# Five-tier state palette, kept in sync with the heroCard QSS in theme.py.
 STATE_COLORS = {
-    ServerState.STOPPED: "#909399",
-    ServerState.STARTING: "#e6a23c",
-    ServerState.RUNNING: "#67c23a",
-    ServerState.STOPPING: "#e6a23c",
-    ServerState.FAILED: "#f56c6c",
+    ServerState.STOPPED: "#4B5563",
+    ServerState.STARTING: "#65A30D",
+    ServerState.RUNNING: "#16A34A",
+    ServerState.STOPPING: "#AEBB4E",
+    ServerState.FAILED: "#EF4444",
 }
 
 STATE_DISPLAY = {
@@ -180,6 +189,15 @@ STATE_DISPLAY = {
     ServerState.STOPPING: "正在停止 / Stopping",
     ServerState.FAILED: "异常 / Failed",
 }
+
+
+def _fmt_bytes(n: float) -> str:
+    """字节数人类可读 / human-readable byte formatting."""
+    for unit in ("B", "KB", "MB", "GB"):
+        if abs(n) < 1024.0:
+            return f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} TB"
 
 
 class StatusPanel(QWidget):
@@ -221,10 +239,16 @@ class StatusPanel(QWidget):
         hero.addWidget(self._state_display)
         self._state_label = QLabel("stopped")
         self._state_label.setVisible(False)
+        self._metrics: dict = {}
+        self._metrics_at: dict = {}
         self._detail_label = QLabel("")
         self._detail_label.setObjectName("heroDetail")
         self._detail_label.setWordWrap(True)
         hero.addWidget(self._detail_label)
+        self._metrics_label = QLabel("")
+        self._metrics_label.setObjectName("heroDetail")
+        self._metrics_label.setVisible(False)
+        hero.addWidget(self._metrics_label)
         self._health_label = QLabel("")
         self._health_label.setObjectName("heroHealth")
         self._health_label.setWordWrap(True)
@@ -239,13 +263,13 @@ class StatusPanel(QWidget):
         controls_layout.addWidget(self._version_label)
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
-        self._btn_start = QPushButton("启动 / Start")
-        self._btn_start.setObjectName("primaryButton")
-        self._btn_stop = QPushButton("停止 / Stop")
+        # 启动与停止合并为单一切换按钮：动作由实际运行态决定。
+        # Start and stop merged into one toggle; the action follows real running state.
+        self._btn_toggle = QPushButton("启动 / Start")
+        self._btn_toggle.setObjectName("primaryButton")
         self._btn_restart = QPushButton("重启 / Restart")
         self._btn_console = QPushButton("打开控制台 / Console")
-        buttons.addWidget(self._btn_start)
-        buttons.addWidget(self._btn_stop)
+        buttons.addWidget(self._btn_toggle)
         buttons.addWidget(self._btn_restart)
         buttons.addWidget(self._btn_console)
         buttons.addStretch(1)
@@ -275,8 +299,7 @@ class StatusPanel(QWidget):
         output_layout.addWidget(self._output, 1)
         root.addWidget(output_card, 1)
 
-        self._btn_start.clicked.connect(self._start)
-        self._btn_stop.clicked.connect(self._stop)
+        self._btn_toggle.clicked.connect(self._toggle_start_stop)
         self._btn_restart.clicked.connect(self._restart)
         self._btn_console.clicked.connect(self._open_console)
         self._btn_doctor.clicked.connect(self._doctor)
@@ -294,17 +317,19 @@ class StatusPanel(QWidget):
         self._hero.setProperty("state", state.value)
         _repolish(self._hero)
         running = self._probe_running()
-        self._btn_start.setEnabled(not running)
-        self._btn_stop.setEnabled(running)
+        self._btn_toggle.setText("停止 / Stop" if running else "启动 / Start")
+        # 切换按钮常可用：动作由探针决定的实际运行态给出。
+        # Toggle stays enabled; the probe decides whether a click stops or starts.
+        self._btn_toggle.setEnabled(True)
         # 重启按钮保持常可用：内部先停后启，任何状态下都安全。
         # Restart stays always enabled: it stops then starts, safe in any state.
         self._btn_restart.setEnabled(True)
         if state == ServerState.FAILED:
-            self._btn_start.setToolTip(
+            self._btn_toggle.setToolTip(
                 "当前为 FAILED：可直接重试；建议先看日志与「检查输出」 / "
                 "state is failed: retry allowed; inspect logs first")
         else:
-            self._btn_start.setToolTip("")
+            self._btn_toggle.setToolTip("")
         self._btn_doctor.setEnabled(not running)
         self._btn_check.setEnabled(not running)
         self._version_label.setText(
@@ -328,7 +353,45 @@ class StatusPanel(QWidget):
         self._detail_label.setText(str(getattr(event, "detail", "") or ""))
         self.refresh_buttons()
 
+    def _refresh_metrics(self) -> None:
+        """指标行：RAM 5s / 显存 10s / 盘符 10s / 目录占用 60s 节奏采集；未运行时隐藏。
+        Metrics row: RAM 5s, VRAM 10s, disk 10s, dir size 60s; hidden when not running."""
+        pid = self._ctrl.process_pid
+        if pid is None or not self._probe_running():
+            self._metrics_label.setVisible(False)
+            return
+        self._metrics_label.setVisible(True)
+        now = time.time()
+        at = self._metrics_at
+        got = self._metrics
+        if now - at.get("ram", 0.0) >= 5:
+            at["ram"] = now
+            got["ram"] = process_rss_mb(pid)
+        if now - at.get("vram", 0.0) >= 10:
+            at["vram"] = now
+            got["vram"] = process_vram_mb(pid)
+        if now - at.get("disk", 0.0) >= 10:
+            at["disk"] = now
+            got["disk"] = disk_free_total_gb(self._ctrl.layout.root)
+        if now - at.get("dir", 0.0) >= 60:
+            at["dir"] = now
+            got["dir"] = dir_size_bytes(self._ctrl.layout.root)
+        ram = got.get("ram")
+        vram = got.get("vram")
+        size = got.get("dir")
+        free_total = got.get("disk")
+        parts = [
+            "Mem " + (_fmt_bytes(ram * 1024 * 1024) if ram else "N/A"),
+            "VRAM " + (_fmt_bytes(vram * 1024 * 1024) if vram else "N/A"),
+        ]
+        if size is not None:
+            parts.append("磁盘占用 " + _fmt_bytes(size))
+        if free_total is not None:
+            parts.append("余 " + _fmt_bytes(free_total[0] * 1024**3))
+        self._metrics_label.setText(" · ".join(parts))
+
     def refresh_health(self) -> None:
+        self._refresh_metrics()
         state = self._ctrl.state
         if state in (ServerState.STARTING, ServerState.STOPPING):
             self._health_label.setText("等待 basalt 就绪… / waiting for basalt")
@@ -366,6 +429,14 @@ class StatusPanel(QWidget):
             return int(server.get("port", 8080))
         except (TypeError, ValueError):
             return 8080
+
+    def _toggle_start_stop(self) -> None:
+        """单一切换按钮：实际在跑则停止，否则启动。
+        Single toggle: stop when actually running, otherwise start."""
+        if self._probe_running():
+            self._stop()
+        else:
+            self._start()
 
     def _start(self) -> None:
         self._ctrl.port = self._config_port()

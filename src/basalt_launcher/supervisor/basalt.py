@@ -99,6 +99,13 @@ class BasaltController:
     # ---- 版本与可执行文件 / version & executable ----
 
     @property
+    def process_pid(self) -> int | None:
+        """当前 basalt 进程 pid（无进程时 None），供资源指标采集。
+        Current basalt process pid (None when no process), for metrics."""
+        handle = self._handle
+        return handle.pid if handle is not None else None
+
+    @property
     def installed_tag(self) -> str | None:
         """登记簿为空时扫描版本目录自动识别并写回 / auto-detect when registry empty.
 

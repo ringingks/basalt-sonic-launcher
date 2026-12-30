@@ -189,13 +189,13 @@ QFrame#heroCard[state="stopped"] {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #4B5563, stop:1 #374151);
 }
 QFrame#heroCard[state="starting"] {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #D97706, stop:1 #B45309);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #65A30D, stop:1 #36530B);
 }
 QFrame#heroCard[state="stopping"] {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #D97706, stop:1 #B45309);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #AEBB4E, stop:1 #7E8A3A);
 }
 QFrame#heroCard[state="running"] {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7F56D9, stop:1 #4F46E5);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #16A34A, stop:1 #166534);
 }
 QFrame#heroCard[state="failed"] {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #EF4444, stop:1 #B91C1C);

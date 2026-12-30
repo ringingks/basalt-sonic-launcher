@@ -35,7 +35,8 @@ Basalt Launcher — Windows x64（v0.2.4）
 7. 如自动重启失败，设置已经保存，请手动退出并重新打开启动器。
 
 【功能】
-- 状态页：启动 / 停止 / 重启 basalt；doctor、config check；打开控制台
+- 状态页：启动/停止合并为单一切换按钮（动作随实际运行态切换文字）；重启、doctor、config check、打开控制台
+- 状态页主卡在运行时显示指标行：进程内存 / 显存（NVIDIA）/ basalt 目录占用 / 盘符余量
 - 异常退出后启停按钮按健康探针自动恢复可操作；重启按钮保持常可用
 - 日志页实时读取 basalt 进程输出（data/logs/basalt-*.log）；basalt 未启动时显示启动器事件
   （用默认浏览器打开 basalt 自带的 Web UI）。停止时终止整棵进程树。
