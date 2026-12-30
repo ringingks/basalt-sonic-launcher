@@ -15,4 +15,5 @@ dist/
 
 # 运行时数据在用户机器上，不入库 / runtime data lives on the user machine, not in the repo
 data/
-
+!src/basalt_launcher/data/
+!src/basalt_launcher/data/**

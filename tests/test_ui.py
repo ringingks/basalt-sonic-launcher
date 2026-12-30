@@ -37,6 +37,8 @@ class UiSmokeTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
+        self.root_path = root
+        self.restarted: list[int] = []
         from basalt_launcher.config import ConfigStore, FlagIndex
         from basalt_launcher.core import AppSettings, AppState, BasaltLayout
         from basalt_launcher.supervisor import BasaltController
@@ -44,6 +46,7 @@ class UiSmokeTest(unittest.TestCase):
         from basalt_launcher.updater.schedule import UpdateSchedule
 
         layout = BasaltLayout.standard(root / "install")
+        self.layout = layout
         for d in (layout.root, layout.versions, layout.config_dir, layout.data_dir,
                   layout.updates_dir, layout.models_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -51,6 +54,7 @@ class UiSmokeTest(unittest.TestCase):
         bin_dir = layout.version_dir("vstub") / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         wrapper = bin_dir / ("basalt.exe" if sys.platform == "win32" else "basalt")
+        self.wrapper_name = wrapper.name
         py = sys.executable
         wrapper.write_text("#!/bin/sh\nexec \"" + py + "\" -m basalt_launcher.stub.basalt_stub \"$@\"\n")
         wrapper.chmod(0o755)
@@ -74,7 +78,8 @@ class UiSmokeTest(unittest.TestCase):
         )
         self.window = MainWindow(layout, self.store, self.index, self.ctrl,
                                  self.app_state, settings, None, self.bridge,
-                                 UpdateSchedule(self.app_state))
+                                 UpdateSchedule(self.app_state),
+                                 on_restart=lambda: self.restarted.append(1))
 
     def tearDown(self):
         try:
@@ -123,6 +128,111 @@ class UiSmokeTest(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.05)
         self.assertEqual(self.window.status_panel._state_label.text(), "running")
+
+    def test_theme_switch_persists(self):
+        from PySide6.QtWidgets import QApplication
+        self.window._set_theme("light")
+        self.assertEqual(self.window.settings_panel._settings.get("theme"), "light")
+        sheet = QApplication.instance().styleSheet()
+        self.assertIn("#F8FAFC", sheet)
+        self.assertFalse(self.window._theme_buttons["light"].icon().isNull())
+        self.window._set_theme("dark")
+        self.assertEqual(self.window.settings_panel._settings.get("theme"), "dark")
+        self.assertIn("#111827", QApplication.instance().styleSheet())
+
+    def test_settings_root_is_editable_and_sidebar_nav_ready(self):
+        panel = self.window.settings_panel
+        self.assertEqual(panel._root_value.text(), str(self.layout.root))
+        self.assertTrue(panel._root_value.isReadOnly())
+        self.assertTrue(panel._btn_change.isEnabled())
+        self.assertEqual(len(self.window._nav_buttons), 5)
+        self.assertEqual(self.window._nav_buttons[0].text(), "状态 / Status")
+        self.assertTrue(self.window._nav_buttons[0].isChecked())
+
+    def test_background_callback_runs_on_main_thread(self):
+        from PySide6.QtCore import QThread
+        from basalt_launcher.ui.windows import run_async
+        results = []
+        keep = []
+
+        def done(value):
+            results.append((value, QThread.currentThread() is self.app.thread()))
+
+        run_async(lambda _w: 7, done, lambda err: results.append((err, False)), keep)
+        deadline = time.monotonic() + 5
+        while not results and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.02)
+        self.assertEqual(results, [(7, True)])
+
+    def test_root_switch_copy_and_restart(self):
+        from PySide6.QtWidgets import QMessageBox as RealMessageBox
+        from basalt_launcher.ui import windows as ui_windows
+
+        calls = []
+
+        class FakeMessageBox(RealMessageBox):
+            def exec(self):
+                for button in self.buttons():
+                    if "复制并切换" in button.text():
+                        self._test_clicked = button
+                return 0
+
+            def clickedButton(self):
+                return getattr(self, "_test_clicked", None)
+
+            @staticmethod
+            def question(*_args, **_kwargs):
+                return RealMessageBox.StandardButton.Yes
+
+            @staticmethod
+            def warning(*args, **_kwargs):
+                calls.append(("warning", args))
+                return RealMessageBox.StandardButton.Ok
+
+            @staticmethod
+            def information(*args, **_kwargs):
+                calls.append(("info", args))
+                return RealMessageBox.StandardButton.Ok
+
+        target = self.root_path / "new-install"
+        original = ui_windows.QMessageBox
+        ui_windows.QMessageBox = FakeMessageBox
+        try:
+            self.window.settings_panel._apply_root(target)
+            deadline = time.monotonic() + 6
+            while not self.restarted and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.02)
+        finally:
+            ui_windows.QMessageBox = original
+        self.assertEqual(self.restarted, [1])
+        self.assertEqual(
+            self.window.settings_panel._settings.get("root_dir"), str(target))
+        self.assertEqual(self.window.settings_panel._root_value.text(), str(target))
+        self.assertTrue((target / "versions" / "vstub" / "bin" / self.wrapper_name).exists())
+        self.assertTrue((target / "config" / "basalt_config.json").exists())
+        # 旧目录保留。The old directory is preserved.
+        self.assertTrue((self.layout.version_dir("vstub") / "bin" / self.wrapper_name).exists())
+        self.assertEqual(calls, [])
+
+    def test_first_run_default_is_beside_launcher_and_cancel_uses_it(self):
+        from unittest import mock
+        from basalt_launcher.core import AppSettings
+        from basalt_launcher.ui import app as ui_app
+
+        settings = AppSettings(self.root_path / "first-run.json")
+        portable = self.root_path / "portable" / "basalt"
+        legacy = self.root_path / "legacy" / "basalt"
+        with mock.patch.object(ui_app, "portable_default_root", return_value=portable), \
+             mock.patch.object(ui_app, "legacy_default_root", return_value=legacy), \
+             mock.patch.object(ui_app.QFileDialog, "getExistingDirectory", return_value=""), \
+             mock.patch.object(ui_app.QMessageBox, "question") as question:
+            chosen = ui_app.choose_initial_root(settings)
+        self.assertEqual(chosen, portable)
+        self.assertEqual(settings.get("root_dir"), str(portable))
+        self.assertTrue(portable.is_dir())
+        question.assert_not_called()
 
 
 if __name__ == "__main__":

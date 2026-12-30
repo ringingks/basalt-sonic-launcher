@@ -182,10 +182,18 @@ class BasaltController:
         停止并杀整棵进程树；返回最终状态。
         Stop and kill the whole process tree; return the final state.
         """
-        if self._machine.state in (ServerState.STOPPED, ServerState.FAILED):
+        if self._machine.state == ServerState.STOPPED:
+            return self._machine.state
+        # FAILED 且没有残留句柄时，把状态收回到 STOPPED，供切换目录等操作继续。
+        # A FAILED state without a live handle is normalized to STOPPED so callers
+        # (for example root switching) can proceed.
+        if self._machine.state == ServerState.FAILED and self._handle is None:
+            self._machine.transition(ServerState.STOPPING, "stopping")
+            self._machine.transition(ServerState.STOPPED, "stopped")
             return self._machine.state
         self._stop_requested = True
-        self._machine.transition(ServerState.STOPPING, "stopping")
+        if self._machine.state != ServerState.STOPPING:
+            self._machine.transition(ServerState.STOPPING, "stopping")
         handle = self._handle
         if handle is None:
             self._machine.transition(ServerState.STOPPED, "stopped")
@@ -228,4 +236,3 @@ class BasaltController:
     def config_check(self, config_path: Path | None = None, timeout: float = 60.0) -> ToolResult:
         path = config_path or self.layout.config_file
         return self._run_tool(["config", "check", str(path)], timeout)
-

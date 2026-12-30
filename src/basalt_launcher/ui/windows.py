@@ -6,20 +6,28 @@ ui.windows: main window and panels - status / config / update / settings / log.
 from __future__ import annotations
 
 import json
+import sys
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIntValidator
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QInputDialog,
-    QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout,
+    QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
+    QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from .. import __version__
 from ..config import ConfigStore, FlagIndex
-from ..core import AppState, BasaltLayout, LogRing
+from ..core import AppState, BasaltLayout, LogRing, RootError, RootSwitchCancelled
+from ..core.rootdir import (
+    check_disk_space, copy_root_data, ensure_writable_dir, format_bytes,
+    portable_default_root, root_kind, validate_root_target,
+)
 from ..supervisor import BasaltController, ControllerError, ServerState, StateEvent
 from ..updater.download import download_asset
 from ..updater.install import Installer
@@ -28,6 +36,7 @@ from ..updater.releases import (
 )
 from ..updater.schedule import UpdateSchedule
 from ..updater.verify import verify_manifest
+from . import theme as ui_theme
 
 
 class CoreBridge(QObject):
@@ -38,6 +47,31 @@ class CoreBridge(QObject):
     """
 
     event = Signal(object)
+
+
+class _Relay(QObject):
+    """
+    主线程回调中转：worker 的信号经队列连接送到这里（对象亲和主线程），
+    再调用普通 Python 回调，避免回调在后台线程里操作界面。
+    Main-thread callback relay: worker signals are queued to this main-thread
+    object before invoking plain Python callbacks, keeping UI work off workers.
+    """
+
+    def __init__(self, on_done, on_fail, on_progress=None):
+        super().__init__()
+        self._on_done = on_done
+        self._on_fail = on_fail
+        self._on_progress = on_progress
+
+    def handle_done(self, result) -> None:
+        self._on_done(result)
+
+    def handle_fail(self, error: str) -> None:
+        self._on_fail(error)
+
+    def handle_progress(self, value: int) -> None:
+        if self._on_progress is not None:
+            self._on_progress(value)
 
 
 class _Worker(QObject):
@@ -63,21 +97,29 @@ class _Worker(QObject):
         self.done.emit(result)
 
 
-def run_async(fn: Callable, on_done, on_fail, keep: list) -> None:
+def run_async(fn: Callable, on_done, on_fail, keep: list, on_progress=None) -> None:
     """
-    把 fn 放进 QThread 执行；keep 列表持有线程防止被回收。
-    Run fn on a QThread; the keep list holds the thread against GC.
+    把 fn 放进 QThread 执行；keep 列表持有线程防止被回收；可选进度回调。
+    Run fn on a QThread; keep holds the thread against GC; optional progress hook.
     """
     thread = QThread()
     worker = _Worker(fn)
+    relay = _Relay(on_done, on_fail, on_progress)
     worker.moveToThread(thread)
     thread.started.connect(worker.run)
-    worker.done.connect(on_done)
-    worker.failed.connect(on_fail)
+    worker.done.connect(relay.handle_done)
+    worker.failed.connect(relay.handle_fail)
+    worker.progress.connect(relay.handle_progress)
     worker.done.connect(thread.quit)
     worker.failed.connect(thread.quit)
     thread.finished.connect(thread.deleteLater)
     keep.append(thread)
+    # 必须同时持有 worker：只保留 QThread 时，Python 侧 worker 会被 GC，
+    # thread.started 的槽不会执行（后台动作看起来“没反应”）。
+    # Keep the worker alive too: owning only the QThread lets the Python worker
+    # be GC'd, so the started slot never runs and background actions silently stall.
+    keep.append(worker)
+    keep.append(relay)
     thread.start()
 
 
@@ -87,12 +129,55 @@ def _http_get_bytes(url: str, timeout: float = 30.0) -> bytes:
         return resp.read()
 
 
+def _card(title: str = "", subtitle: str = "") -> tuple[QFrame, QVBoxLayout]:
+    """圆角卡片容器。Rounded card container."""
+    card = QFrame()
+    card.setObjectName("card")
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(18, 16, 18, 16)
+    layout.setSpacing(10)
+    if title:
+        label = QLabel(title)
+        label.setObjectName("cardTitle")
+        layout.addWidget(label)
+    if subtitle:
+        sub = QLabel(subtitle)
+        sub.setObjectName("cardSubtitle")
+        sub.setWordWrap(True)
+        layout.addWidget(sub)
+    return card, layout
+
+
+def _style_form(form: QFormLayout) -> None:
+    """统一表单间距与对齐。Unify form spacing and alignment."""
+    form.setContentsMargins(0, 0, 0, 0)
+    form.setHorizontalSpacing(12)
+    form.setVerticalSpacing(9)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+
+def _repolish(widget: QWidget) -> None:
+    """动态属性改变后重算 QSS。Re-polish QSS after a dynamic property changes."""
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+    widget.update()
+
+
 STATE_COLORS = {
     ServerState.STOPPED: "#909399",
     ServerState.STARTING: "#e6a23c",
     ServerState.RUNNING: "#67c23a",
     ServerState.STOPPING: "#e6a23c",
     ServerState.FAILED: "#f56c6c",
+}
+
+STATE_DISPLAY = {
+    ServerState.STOPPED: "已停止 / Stopped",
+    ServerState.STARTING: "启动中 / Starting",
+    ServerState.RUNNING: "运行中 / Running",
+    ServerState.STOPPING: "正在停止 / Stopping",
+    ServerState.FAILED: "异常 / Failed",
 }
 
 
@@ -110,33 +195,85 @@ class StatusPanel(QWidget):
         self._store = store
         self._threads: list = []
         root = QVBoxLayout(self)
-        head = QHBoxLayout()
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+
+        # 状态主卡：颜色随状态变化（QSS 动态属性 state）。
+        # Hero status card: colour follows the state via the QSS state property.
+        self._hero = QFrame()
+        self._hero.setObjectName("heroCard")
+        self._hero.setProperty("state", "stopped")
+        hero = QVBoxLayout(self._hero)
+        hero.setContentsMargins(22, 20, 22, 20)
+        hero.setSpacing(6)
+        top = QHBoxLayout()
         self._dot = QLabel("●")
+        self._dot.setObjectName("heroDot")
+        caption = QLabel("BASALT 服务状态 / SERVICE STATUS")
+        caption.setObjectName("heroCaption")
+        top.addWidget(self._dot)
+        top.addWidget(caption)
+        top.addStretch(1)
+        hero.addLayout(top)
+        self._state_display = QLabel("已停止 / Stopped")
+        self._state_display.setObjectName("heroState")
+        hero.addWidget(self._state_display)
         self._state_label = QLabel("stopped")
+        self._state_label.setVisible(False)
         self._detail_label = QLabel("")
-        head.addWidget(self._dot)
-        head.addWidget(self._state_label)
-        head.addWidget(self._detail_label, 1)
-        root.addLayout(head)
+        self._detail_label.setObjectName("heroDetail")
+        self._detail_label.setWordWrap(True)
+        hero.addWidget(self._detail_label)
         self._health_label = QLabel("")
-        root.addWidget(self._health_label)
+        self._health_label.setObjectName("heroHealth")
+        self._health_label.setWordWrap(True)
+        hero.addWidget(self._health_label)
+        root.addWidget(self._hero)
+
+        controls_card, controls_layout = _card(
+            "控制 / Controls", "启动、停止与运行检查 / Start, stop and diagnostics"
+        )
         self._version_label = QLabel("")
-        root.addWidget(self._version_label)
+        self._version_label.setObjectName("metaValue")
+        controls_layout.addWidget(self._version_label)
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
         self._btn_start = QPushButton("启动 / Start")
+        self._btn_start.setObjectName("primaryButton")
         self._btn_stop = QPushButton("停止 / Stop")
         self._btn_restart = QPushButton("重启 / Restart")
         self._btn_console = QPushButton("打开控制台 / Console")
+        buttons.addWidget(self._btn_start)
+        buttons.addWidget(self._btn_stop)
+        buttons.addWidget(self._btn_restart)
+        buttons.addWidget(self._btn_console)
+        buttons.addStretch(1)
+        controls_layout.addLayout(buttons)
+        checks = QHBoxLayout()
+        checks.setSpacing(8)
         self._btn_doctor = QPushButton("doctor")
+        self._btn_doctor.setObjectName("ghostButton")
+        self._btn_doctor.setToolTip("运行 basalt doctor，检查驱动与运行环境 / check drivers and runtime")
         self._btn_check = QPushButton("config check")
-        for b in (self._btn_start, self._btn_stop, self._btn_restart,
-                  self._btn_console, self._btn_doctor, self._btn_check):
-            buttons.addWidget(b)
-        root.addLayout(buttons)
+        self._btn_check.setObjectName("ghostButton")
+        self._btn_check.setToolTip("运行 basalt config check，检查当前配置 / validate the current config")
+        checks.addWidget(self._btn_doctor)
+        checks.addWidget(self._btn_check)
+        checks.addStretch(1)
+        controls_layout.addLayout(checks)
+        root.addWidget(controls_card)
+
+        output_card, output_layout = _card(
+            "检查输出 / Output", "doctor 与 config check 的 stdout / stderr 会显示在这里。"
+        )
         self._output = QPlainTextEdit()
+        self._output.setObjectName("console")
         self._output.setReadOnly(True)
         self._output.setMaximumBlockCount(2000)
-        root.addWidget(self._output, 1)
+        self._output.setMinimumHeight(150)
+        output_layout.addWidget(self._output, 1)
+        root.addWidget(output_card, 1)
+
         self._btn_start.clicked.connect(self._start)
         self._btn_stop.clicked.connect(self._stop)
         self._btn_restart.clicked.connect(self._restart)
@@ -151,9 +288,10 @@ class StatusPanel(QWidget):
 
     def refresh_buttons(self) -> None:
         state = self._ctrl.state
-        self._dot.setText("●")
-        self._dot.setStyleSheet("color: " + STATE_COLORS.get(state, "#909399"))
         self._state_label.setText(state.value)
+        self._state_display.setText(STATE_DISPLAY.get(state, state.value))
+        self._hero.setProperty("state", state.value)
+        _repolish(self._hero)
         self._btn_start.setEnabled(state == ServerState.STOPPED)
         self._btn_stop.setEnabled(state in (ServerState.STARTING, ServerState.RUNNING))
         self._btn_restart.setEnabled(state in (ServerState.STARTING, ServerState.RUNNING))
@@ -162,15 +300,23 @@ class StatusPanel(QWidget):
         self._btn_check.setEnabled(not running)
         self._version_label.setText(
             "当前版本 / installed: " + str(self._ctrl.installed_tag or "无 / none"))
+        self.refresh_health()
 
     def apply_event(self, event) -> None:
         self._detail_label.setText(str(getattr(event, "detail", "") or ""))
         self.refresh_buttons()
 
     def refresh_health(self) -> None:
+        state = self._ctrl.state
+        if state in (ServerState.STARTING, ServerState.STOPPING):
+            self._health_label.setText("等待 basalt 就绪… / waiting for basalt")
+            return
+        if state != ServerState.RUNNING:
+            self._health_label.setText("服务未运行 / service is not running")
+            return
         snap = self._ctrl.last_health
         if snap is None or not getattr(snap, "reachable", False):
-            self._health_label.setText("")
+            self._health_label.setText("等待健康检查… / waiting for health check")
             return
         parts = ["健康 / health: reachable"]
         if getattr(snap, "loaded", False):
@@ -238,7 +384,6 @@ class StatusPanel(QWidget):
                   self._threads)
 
 
-
 def _coerce(text: str):
     """
     表单文本归一化：先试 int，再试 float，原样保留 string。
@@ -257,12 +402,10 @@ def _coerce(text: str):
 
 class ConfigPanel(QWidget):
     """
-    配置面板：models[] 列表 + server/entry 字段表单；保存走 ConfigStore
+    配置面板：models[] 列表 + server/engine/entry 字段表单；保存走 ConfigStore
     （备份、历史、schema 校验），并提示与运行实例的漂移。
-
-    Config panel: models[] list plus server/entry field forms; saving goes through
-    ConfigStore (backup, history, schema validation) and warns about drift from the
-    running instance.
+    Config panel: models[] list plus server/engine/entry forms; saving goes through
+    ConfigStore (backup, history, schema validation) and warns about drift.
     """
 
     def __init__(self, store: ConfigStore, index: FlagIndex,
@@ -277,34 +420,56 @@ class ConfigPanel(QWidget):
         self._entry_group: QWidget | None = None
         self._data: dict = {}
         root = QVBoxLayout(self)
-        self._drift_banner = QLabel("⚠ 配置与运行实例不一致，重启 basalt 后生效 / config drifted; restart to apply")
-        self._drift_banner.setStyleSheet("color: #e6a23c; background: #fdf6ec; padding: 4px;")
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
+        self._drift_banner = QLabel(
+            "⚠ 配置与运行实例不一致，重启 basalt 后生效 / config drifted; restart to apply")
+        self._drift_banner.setObjectName("warningBanner")
+        self._drift_banner.setWordWrap(True)
         self._drift_banner.hide()
         root.addWidget(self._drift_banner)
         body = QHBoxLayout()
-        left = QVBoxLayout()
-        left.addWidget(QLabel("模型列表 / models"))
+        body.setSpacing(14)
+        left_card, left_layout = _card(
+            "模型列表 / Models", "选中一个条目后在右侧编辑字段。"
+        )
+        left_card.setFixedWidth(250)
         self._model_list = QListWidget()
-        left.addWidget(self._model_list, 1)
+        left_layout.addWidget(self._model_list, 1)
         row = QHBoxLayout()
+        row.setSpacing(8)
         btn_add = QPushButton("添加 / Add")
         btn_remove = QPushButton("移除 / Remove")
         row.addWidget(btn_add)
         row.addWidget(btn_remove)
-        left.addLayout(row)
-        body.addLayout(left)
+        left_layout.addLayout(row)
+        body.addWidget(left_card)
+        right_card, right_layout = _card(
+            "配置字段 / Fields",
+            "server{}、engine{} 与 models[] 条目的字段来自 flags.toml 元数据。",
+        )
         self._form_scroll = QScrollArea()
         self._form_scroll.setWidgetResizable(True)
+        self._form_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._form_host = QWidget()
+        self._form_host.setObjectName("formHost")
         self._form_layout = QVBoxLayout(self._form_host)
+        self._form_layout.setContentsMargins(0, 0, 4, 0)
+        self._form_layout.setSpacing(12)
         self._form_scroll.setWidget(self._form_host)
-        body.addWidget(self._form_scroll, 1)
+        right_layout.addWidget(self._form_scroll, 1)
+        body.addWidget(right_card, 1)
         root.addLayout(body, 1)
         bottom = QHBoxLayout()
+        bottom.setSpacing(8)
         self._status_label = QLabel("")
+        self._status_label.setObjectName("statusText")
+        self._status_label.setWordWrap(True)
         bottom.addWidget(self._status_label, 1)
         btn_reload = QPushButton("重新加载 / Reload")
+        btn_reload.setObjectName("ghostButton")
         btn_save = QPushButton("保存 / Save")
+        btn_save.setObjectName("primaryButton")
         bottom.addWidget(btn_reload)
         bottom.addWidget(btn_save)
         root.addLayout(bottom)
@@ -328,6 +493,9 @@ class ConfigPanel(QWidget):
             self._status_label.setText("加载失败 / load failed: " + str(exc))
             return
         self._data = data
+        # 重建表单期间屏蔽选中信号，避免重复触发 model entry 重建。
+        # Block selection signals while repopulating to avoid a redundant entry rebuild.
+        self._model_list.blockSignals(True)
         self._model_list.clear()
         for entry in data.get("models") or []:
             if isinstance(entry, dict):
@@ -335,6 +503,7 @@ class ConfigPanel(QWidget):
                 self._model_list.addItem(name)
         if self._model_list.count() > 0:
             self._model_list.setCurrentRow(0)
+        self._model_list.blockSignals(False)
         self._rebuild_server_form(data.get("server") or {})
         self._rebuild_engine_form(data.get("engine") or {})
         self._rebuild_entry_form()
@@ -389,6 +558,7 @@ class ConfigPanel(QWidget):
         self._clear_form()
         group = QGroupBox("server 块 / server block")
         form = QFormLayout(group)
+        _style_form(form)
         for name in self._index.keys_of_scope("server", ("server",)):
             fm = self._index.field_meta("server", name)
             if fm is None:
@@ -407,6 +577,7 @@ class ConfigPanel(QWidget):
             return
         group = QGroupBox("engine 块 / engine block（对所有模型生效 / applies to all models）")
         form = QFormLayout(group)
+        _style_form(form)
         for name in keys:
             fm = self._index.field_meta("engine", name)
             if fm is None:
@@ -422,6 +593,7 @@ class ConfigPanel(QWidget):
             idx = self._form_layout.indexOf(self._entry_group)
             if idx >= 0:
                 self._form_layout.removeWidget(self._entry_group)
+            self._entry_group.setParent(None)
             self._entry_group.deleteLater()
             self._entry_group = None
         entries = self._data.get("models") or []
@@ -429,6 +601,7 @@ class ConfigPanel(QWidget):
         entry_data = entries[row] if 0 <= row < len(entries) and isinstance(entries[row], dict) else {}
         group = QGroupBox("模型条目 / model entry" + ("" if entry_data else "（先添加模型）"))
         form = QFormLayout(group)
+        _style_form(form)
         self._entry_widgets = {}
         for name in self._index.keys_of_scope("server", ("entry", "model-entry")):
             fm = self._index.field_meta("server", name)
@@ -446,6 +619,7 @@ class ConfigPanel(QWidget):
             item = self._form_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.setParent(None)
                 widget.deleteLater()
         self._server_widgets = {}
         self._engine_widgets = {}
@@ -516,7 +690,6 @@ class UpdatePanel(QWidget):
     """
     更新面板：每日首次启动自动检测（也可手动），发现新版即自动下载并验签，
     安装永远由用户手动一键触发。
-
     Update panel: auto-check on first launch each day (manual button too); a newer
     stable release is auto-downloaded and verified; installation is always a manual
     one-click action by the user.
@@ -533,40 +706,77 @@ class UpdatePanel(QWidget):
         self._threads: list = []
         self._pending: dict | None = None
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        card, layout_body = _card(
+            "版本更新 / Version update",
+            "每日首次启动自动检测 GitHub 官方 stable 发布；安装前会校验 minisign 签名与 SHA-256。",
+        )
+        info_row = QHBoxLayout()
+        info_row.setSpacing(28)
+        installed_box = QVBoxLayout()
+        installed_box.setSpacing(2)
+        installed_caption = QLabel("当前版本 / INSTALLED")
+        installed_caption.setObjectName("cardSubtitle")
         self._installed_label = QLabel("")
-        root.addWidget(self._installed_label)
-        self._latest_label = QLabel("")
-        root.addWidget(self._latest_label)
+        self._installed_label.setObjectName("metaValue")
+        installed_box.addWidget(installed_caption)
+        installed_box.addWidget(self._installed_label)
+        latest_box = QVBoxLayout()
+        latest_box.setSpacing(2)
+        latest_caption = QLabel("最新版本 / LATEST")
+        latest_caption.setObjectName("cardSubtitle")
+        self._latest_label = QLabel("尚未检测 / not checked")
+        self._latest_label.setObjectName("versionValue")
+        latest_box.addWidget(latest_caption)
+        latest_box.addWidget(self._latest_label)
+        info_row.addLayout(installed_box)
+        info_row.addLayout(latest_box)
+        info_row.addStretch(1)
+        layout_body.addLayout(info_row)
         self._summary_label = QLabel("")
+        self._summary_label.setObjectName("cardSubtitle")
         self._summary_label.setWordWrap(True)
-        root.addWidget(self._summary_label)
+        layout_body.addWidget(self._summary_label)
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
         self._progress.hide()
-        root.addWidget(self._progress)
+        layout_body.addWidget(self._progress)
         row = QHBoxLayout()
+        row.setSpacing(8)
         self._btn_check = QPushButton("立即检测 / Check now")
         self._btn_install = QPushButton("安装并重启 / Install & restart")
+        self._btn_install.setObjectName("primaryButton")
         self._btn_install.setEnabled(False)
         row.addWidget(self._btn_check)
         row.addWidget(self._btn_install)
         row.addStretch(1)
-        root.addLayout(row)
+        layout_body.addLayout(row)
         self._status_label = QLabel("")
+        self._status_label.setObjectName("statusText")
         self._status_label.setWordWrap(True)
-        root.addWidget(self._status_label)
+        layout_body.addWidget(self._status_label)
+        root.addWidget(card)
+        root.addStretch(1)
         self._btn_check.clicked.connect(self.check_now)
         self._btn_install.clicked.connect(self._install)
         self.refresh_installed()
 
     def refresh_installed(self) -> None:
-        self._installed_label.setText(
-            "当前版本 / installed: " + str(self._ctrl.installed_tag or "无 / none"))
+        self._installed_label.setText(str(self._ctrl.installed_tag or "无 / none"))
 
     def check_now(self) -> None:
         self._set_status("检测中… / checking…")
         self._btn_check.setEnabled(False)
-        run_async(self._check_task, self._on_checked, self._on_failed, self._threads)
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._progress.show()
+        run_async(self._check_task, self._on_checked, self._on_failed, self._threads,
+                  on_progress=self._set_progress)
+
+    def _set_progress(self, value: int) -> None:
+        if self._progress.isVisible():
+            self._progress.setValue(max(0, min(100, int(value))))
 
     def _check_task(self, worker):
         info = fetch_latest_release()
@@ -606,7 +816,7 @@ class UpdatePanel(QWidget):
         self._progress.hide()
         self._btn_check.setEnabled(True)
         info = result["info"]
-        self._latest_label.setText("最新 stable / latest: " + info.tag + "（" + info.published_at[:10] + "）")
+        self._latest_label.setText(info.tag + " · " + info.published_at[:10])
         self._summary_label.setText(info.summary)
         newer = result.get("asset") is not None
         if newer:
@@ -636,17 +846,23 @@ class UpdatePanel(QWidget):
         archive = self._pending["dest"]
         self._set_status("安装中… / installing…")
         self._btn_install.setEnabled(False)
+        self._progress.setRange(0, 0)
+        self._progress.show()
         installer = Installer(self._layout, self._ctrl, self._app_state)
         run_async(lambda _w: installer.install(tag, archive, restart=True),
                   lambda outcome: self._on_installed(outcome),
                   lambda err: self._on_install_failed(err), self._threads)
 
     def _on_installed(self, outcome) -> None:
+        self._progress.hide()
+        self._progress.setRange(0, 100)
         self.refresh_installed()
         self._btn_install.setEnabled(False)
         self._set_status(str(getattr(outcome, "message", outcome)))
 
     def _on_install_failed(self, err: str) -> None:
+        self._progress.hide()
+        self._progress.setRange(0, 100)
         self._btn_install.setEnabled(True)
         self._set_status("安装失败（已回滚）/ install failed (rolled back): " + err)
 
@@ -656,14 +872,58 @@ class UpdatePanel(QWidget):
 
 class SettingsPanel(QWidget):
     """
-    设置面板：退出策略、启动超时、轮询间隔、安装根目录（只读展示）。
-    Settings panel: quit policy, startup timeout, poll interval, install root (read-only).
+    设置面板：basalt 安装目录（可选择、复制迁移）、退出策略、启动超时、轮询间隔。
+    Settings panel: selectable basalt root (with copy migration), quit policy,
+    startup timeout and poll interval.
     """
 
-    def __init__(self, settings, layout: BasaltLayout, parent: QWidget | None = None):
+    def __init__(self, settings, layout: BasaltLayout,
+                 ctrl: BasaltController | None = None,
+                 on_restart: Callable[[], None] | None = None,
+                 parent: QWidget | None = None):
         super().__init__(parent)
+        self._settings = settings
+        self._layout = layout
+        self._ctrl = ctrl
+        self._on_restart = on_restart
+        self._threads: list = []
+        self._busy = False
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+
+        root_card, root_layout = _card(
+            "basalt 安装目录 / Install directory",
+            "basalt 的程序、模型与数据都放在这个目录。默认是启动器同级的 basalt 目录；"
+            "更改后会自动重启启动器。复制不会删除旧目录。",
+        )
+        self._root_value = QLineEdit(str(layout.root))
+        self._root_value.setObjectName("pathField")
+        self._root_value.setReadOnly(True)
+        self._root_value.setToolTip(str(layout.root))
+        root_layout.addWidget(self._root_value)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self._btn_change = QPushButton("更改目录… / Change…")
+        self._btn_change.setObjectName("primaryButton")
+        self._btn_open = QPushButton("打开目录 / Open")
+        self._btn_reset = QPushButton("恢复默认 / Default")
+        row.addWidget(self._btn_change)
+        row.addWidget(self._btn_open)
+        row.addWidget(self._btn_reset)
+        row.addStretch(1)
+        root_layout.addLayout(row)
+        self._root_status = QLabel("")
+        self._root_status.setObjectName("statusText")
+        self._root_status.setWordWrap(True)
+        root_layout.addWidget(self._root_status)
+        root.addWidget(root_card)
+
+        behavior_card, behavior_layout = _card(
+            "行为 / Behavior", "启动超时与轮询间隔在下次启动启动器时生效。",
+        )
         form = QFormLayout()
+        _style_form(form)
         self._chk_stop = QCheckBox("退出面板时停止 basalt / stop basalt on quit")
         self._chk_stop.setChecked(bool(settings.get("stop_on_exit")))
         self._chk_stop.toggled.connect(lambda v: settings.set("stop_on_exit", bool(v)))
@@ -680,9 +940,198 @@ class SettingsPanel(QWidget):
         self._spin_poll.setSuffix(" 秒 / sec")
         self._spin_poll.valueChanged.connect(lambda v: settings.set("poll_interval_sec", v))
         form.addRow(QLabel("健康轮询间隔（下次启动生效）/ poll interval:"), self._spin_poll)
-        form.addRow(QLabel("安装根目录 / install root:"), QLabel(str(layout.root)))
-        root.addLayout(form)
+        behavior_layout.addLayout(form)
+        root.addWidget(behavior_card)
         root.addStretch(1)
+
+        self._btn_change.clicked.connect(self._choose_root)
+        self._btn_open.clicked.connect(self._open_root)
+        self._btn_reset.clicked.connect(self._reset_root)
+
+    # ---- 安装目录 / install root ----
+
+    def _set_root_controls_enabled(self, enabled: bool) -> None:
+        for button in (self._btn_change, self._btn_open, self._btn_reset):
+            button.setEnabled(enabled)
+
+    def _choose_root(self) -> None:
+        if self._busy:
+            return
+        start = str(self._layout.root) if self._layout.root.exists() else str(self._layout.root.parent)
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择 basalt 安装目录 / Choose install directory", start,
+            QFileDialog.Option.ShowDirsOnly,
+        )
+        if not chosen:
+            return
+        self._apply_root(Path(chosen))
+
+    def _reset_root(self) -> None:
+        if self._busy:
+            return
+        self._apply_root(portable_default_root())
+
+    def _open_root(self) -> None:
+        path = self._layout.root
+        if path.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        else:
+            QMessageBox.warning(self, "目录不存在 / Directory missing", str(path))
+
+    def _apply_root(self, target: Path) -> None:
+        """校验目标、询问迁移方式、停服并执行复制/切换。
+        Validate the target, ask about migration, stop basalt and switch."""
+        if self._busy:
+            return
+        old_root = Path(self._layout.root)
+        try:
+            target = validate_root_target(target, old_root)
+        except RootError as exc:
+            QMessageBox.warning(self, "目录不可用 / Invalid directory", str(exc))
+            return
+        kind = root_kind(target)
+        action = ""
+        if kind == "file":
+            QMessageBox.warning(self, "目录不可用 / Invalid directory", str(target) + " 是文件 / is a file")
+            return
+        if kind == "layout":
+            answer = QMessageBox.question(
+                self, "已有 basalt 数据 / Existing basalt data",
+                "目标目录已包含 basalt 数据：\n\n" + str(target)
+                + "\n\n直接使用该目录？当前目录的数据不会复制过去。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            action = "adopt"
+        elif kind == "nonempty":
+            QMessageBox.warning(
+                self, "目录不可用 / Directory not usable",
+                "目标目录非空，且不是 basalt 数据目录。\n"
+                + "请选择空目录或已有的 basalt 数据目录。\n\n" + str(target),
+            )
+            return
+        else:
+            box = QMessageBox(self)
+            box.setWindowTitle("复制现有数据？ / Copy existing data?")
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(
+                "新目录：\n" + str(target) + "\n\n"
+                + "把当前目录的 basalt 数据（versions / config / models / data / api-key.txt）"
+                + "复制过去，还是只切换到空目录？\n\n复制不会删除当前目录。"
+            )
+            btn_copy = box.addButton("复制并切换 / Copy & switch", QMessageBox.ButtonRole.AcceptRole)
+            btn_switch = box.addButton("仅切换 / Switch only", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("取消 / Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_copy)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_copy:
+                action = "copy"
+            elif clicked is btn_switch:
+                action = "switch"
+            else:
+                return
+
+        try:
+            ensure_writable_dir(target)
+            if action == "copy":
+                check_disk_space(old_root, target)
+        except RootError as exc:
+            QMessageBox.warning(self, "目录不可用 / Invalid directory", str(exc))
+            return
+
+        state = self._ctrl.state if self._ctrl is not None else ServerState.STOPPED
+        was_running = state in (ServerState.STARTING, ServerState.RUNNING)
+        if state in (ServerState.STARTING, ServerState.RUNNING, ServerState.STOPPING):
+            answer = QMessageBox.question(
+                self, "需要停止 basalt / Stop basalt first",
+                "更改目录前需要先停止 basalt。是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        cancel_event = threading.Event()
+        dialog: QProgressDialog | None = None
+        if action == "copy":
+            dialog = QProgressDialog("正在复制现有数据… / Copying data…", "取消 / Cancel", 0, 100, self)
+            dialog.setWindowTitle("切换安装目录 / Switching install directory")
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            dialog.setMinimumDuration(0)
+            dialog.setAutoClose(False)
+            dialog.setAutoReset(False)
+            dialog.setValue(0)
+            dialog.canceled.connect(cancel_event.set)
+            dialog.show()
+        self._busy = True
+        self._set_root_controls_enabled(False)
+        self._root_status.setText("正在切换目录… / switching install directory…")
+
+        def task(worker):
+            if self._ctrl is not None and self._ctrl.state != ServerState.STOPPED:
+                final = self._ctrl.stop()
+                if final != ServerState.STOPPED:
+                    raise RootError("无法停止 basalt / cannot stop basalt: " + final.value)
+            if action == "copy":
+                def report(done: int, total: int) -> None:
+                    pct = 100 if not total else int(done * 100 / total)
+                    worker.progress.emit(pct)
+                return copy_root_data(old_root, target, progress=report,
+                                      cancel=cancel_event.is_set)
+            return {"files": 0, "bytes": 0, "target": str(target)}
+
+        def close_dialog() -> None:
+            nonlocal dialog
+            if dialog is not None:
+                dialog.blockSignals(True)
+                # QProgressDialog.close() 在模态进度框里可能进入嵌套事件循环；
+                # 用 hide() 收起再延迟销毁，避免回调卡死。
+                # QProgressDialog.close() can spin a nested loop while modal;
+                # hide it instead, then delete it later.
+                dialog.hide()
+                dialog.deleteLater()
+                dialog = None
+
+        def on_progress(value: int) -> None:
+            if dialog is not None and dialog.isVisible():
+                dialog.setValue(max(0, min(100, int(value))))
+
+        def on_done(result) -> None:
+            close_dialog()
+            self._settings.set("root_dir", str(target))
+            self._root_value.setText(str(target))
+            self._root_value.setToolTip(str(target))
+            extra = ""
+            if action == "copy":
+                extra = (" · 已复制 " + str(int(result.get("files", 0))) + " 个文件 / "
+                         + format_bytes(int(result.get("bytes", 0))))
+            self._root_status.setText("已切换到新目录" + extra + "，正在重启启动器… / switched; relaunching…")
+            if self._on_restart is None:
+                self._root_status.setText("已保存新目录；请手动重启启动器后生效 / saved; restart the launcher")
+                self._busy = False
+                self._set_root_controls_enabled(False)
+                return
+            QTimer.singleShot(600, self._on_restart)
+
+        def on_fail(err: str) -> None:
+            close_dialog()
+            self._busy = False
+            self._set_root_controls_enabled(True)
+            self._root_status.setText("切换失败 / switch failed: " + err)
+            if was_running and self._ctrl is not None and self._ctrl.state == ServerState.STOPPED:
+                try:
+                    self._ctrl.start()
+                except Exception as exc:  # noqa: BLE001
+                    self._root_status.setText(self._root_status.text() + "；重启旧 basalt 失败 / restart failed: " + str(exc))
+            if "取消" in err or "cancelled" in err.lower():
+                QMessageBox.information(self, "已取消 / Cancelled", "已取消切换，目录未改变。")
+            else:
+                QMessageBox.warning(self, "切换失败 / Switch failed", err)
+
+        run_async(task, on_done, on_fail, self._threads, on_progress=on_progress)
 
 
 class LogPanel(QWidget):
@@ -694,10 +1143,17 @@ class LogPanel(QWidget):
         super().__init__(parent)
         self._ring = ring
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        card, layout_body = _card(
+            "运行日志 / Application log", "启动器自身的日志（最近 200 条）。basalt 进程日志在 data/logs 下。",
+        )
         self._view = QPlainTextEdit()
+        self._view.setObjectName("console")
         self._view.setReadOnly(True)
         self._view.setMaximumBlockCount(500)
-        root.addWidget(self._view)
+        layout_body.addWidget(self._view, 1)
+        root.addWidget(card, 1)
         self._timer = QTimer(self)
         self._timer.setInterval(2000)
         self._timer.timeout.connect(self._refresh)
@@ -715,25 +1171,180 @@ class LogPanel(QWidget):
 
 class MainWindow(QWidget):
     """
-    主窗口：五个面板的容器；事件桥连到状态面板。
-    Main window: container for the five panels; the event bridge feeds the status panel.
+    主窗口：左侧导航栏 + 右侧内容区；事件桥连到状态面板。
+    Main window: sidebar navigation plus content area; the bridge feeds the status panel.
     """
 
-    def __init__(self, layout, store, index, ctrl, app_state, settings, ring, bridge, schedule):
+    PAGES = (
+        ("状态 / Status", "status", "启停 basalt 并查看健康状态 / Start, stop and monitor basalt"),
+        ("配置 / Config", "config", "模型、server 与 engine 参数 / Models, server and engine settings"),
+        ("更新 / Update", "update", "从 GitHub 官方发布获取新版本 / Official stable releases from GitHub"),
+        ("设置 / Settings", "settings", "安装目录、退出策略与轮询参数 / Install root, quit policy and polling"),
+        ("日志 / Log", "log", "启动器运行日志 / Launcher application log"),
+    )
+
+    def __init__(self, layout, store, index, ctrl, app_state, settings, ring, bridge, schedule,
+                 on_restart: Callable[[], None] | None = None):
         super().__init__()
-        self.setWindowTitle("Basalt Launcher 0.1.0")
-        self.resize(860, 640)
-        tabs = QTabWidget()
+        self._settings = settings
+        self._on_restart = on_restart
+        self.setObjectName("root")
+        self.setWindowTitle("Basalt Launcher " + __version__)
+        self.resize(1120, 760)
+        self.setMinimumSize(960, 640)
+
+        initial_theme = ui_theme.normalize_mode(settings.get("theme") or "dark")
+        self._theme = ui_theme.apply_theme(QApplication.instance(), initial_theme)
+        self._theme_mode = initial_theme
+        self._apply_titlebar_theme()
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_sidebar())
+
+        content = QWidget()
+        content.setObjectName("content")
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(28, 22, 28, 24)
+        content_layout.setSpacing(14)
+        self._page_title = QLabel("")
+        self._page_title.setObjectName("pageTitle")
+        self._page_subtitle = QLabel("")
+        self._page_subtitle.setObjectName("pageSubtitle")
+        self._page_subtitle.setWordWrap(True)
+        content_layout.addWidget(self._page_title)
+        content_layout.addWidget(self._page_subtitle)
+
         self.status_panel = StatusPanel(ctrl, layout, store)
         self.config_panel = ConfigPanel(store, index, ctrl)
         self.update_panel = UpdatePanel(layout, app_state, ctrl, schedule)
-        self.settings_panel = SettingsPanel(settings, layout)
+        self.settings_panel = SettingsPanel(settings, layout, ctrl=ctrl, on_restart=on_restart)
         self.log_panel = LogPanel(ring)
-        tabs.addTab(self.status_panel, "状态 / Status")
-        tabs.addTab(self.config_panel, "配置 / Config")
-        tabs.addTab(self.update_panel, "更新 / Update")
-        tabs.addTab(self.settings_panel, "设置 / Settings")
-        tabs.addTab(self.log_panel, "日志 / Log")
-        root = QVBoxLayout(self)
-        root.addWidget(tabs)
+        self._stack = QStackedWidget()
+        for panel in (self.status_panel, self.config_panel, self.update_panel,
+                      self.settings_panel, self.log_panel):
+            self._stack.addWidget(panel)
+        content_layout.addWidget(self._stack, 1)
+        outer.addWidget(content, 1)
         bridge.event.connect(self.status_panel.apply_event)
+        self._theme_buttons[initial_theme].setChecked(True)
+        self._select_page(0)
+
+    def _build_sidebar(self) -> QFrame:
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(236)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(18, 22, 18, 18)
+        layout.setSpacing(6)
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(ui_theme.app_pixmap(42))
+        logo.setFixedSize(42, 42)
+        brand_row.addWidget(logo)
+        brand_text = QVBoxLayout()
+        brand_text.setSpacing(0)
+        brand_title = QLabel("Basalt")
+        brand_title.setObjectName("brandTitle")
+        brand_sub = QLabel("启动器 / Launcher")
+        brand_sub.setObjectName("brandSubtitle")
+        brand_text.addWidget(brand_title)
+        brand_text.addWidget(brand_sub)
+        brand_row.addLayout(brand_text)
+        brand_row.addStretch(1)
+        layout.addLayout(brand_row)
+        layout.addSpacing(18)
+        section = QLabel("导航 / NAVIGATION")
+        section.setObjectName("navSection")
+        layout.addWidget(section)
+        layout.addSpacing(2)
+        self._nav_buttons: list[QPushButton] = []
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+        for index, (title, _kind, _subtitle) in enumerate(self.PAGES):
+            button = QPushButton(title)
+            button.setObjectName("navButton")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFixedHeight(42)
+            button.setIconSize(QSize(18, 18))
+            button.clicked.connect(lambda _checked, i=index: self._select_page(i))
+            self._nav_group.addButton(button, index)
+            self._nav_buttons.append(button)
+            layout.addWidget(button)
+        layout.addStretch(1)
+        theme_switch = QFrame()
+        theme_switch.setObjectName("themeSwitch")
+        theme_layout = QHBoxLayout(theme_switch)
+        theme_layout.setContentsMargins(4, 4, 4, 4)
+        theme_layout.setSpacing(2)
+        self._theme_buttons: dict[str, QPushButton] = {}
+        self._theme_group = QButtonGroup(self)
+        self._theme_group.setExclusive(True)
+        for mode, label in (("dark", "深色"), ("light", "浅色")):
+            button = QPushButton(label)
+            button.setObjectName("themeButton")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setIconSize(QSize(14, 14))
+            button.setMinimumHeight(30)
+            button.clicked.connect(lambda _checked, m=mode: self._set_theme(m))
+            self._theme_group.addButton(button)
+            self._theme_buttons[mode] = button
+            theme_layout.addWidget(button)
+        layout.addWidget(theme_switch)
+        layout.addSpacing(6)
+        version = QLabel("Basalt Launcher v" + __version__)
+        version.setObjectName("sidebarVersion")
+        version.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(version)
+        return sidebar
+
+    def _refresh_icons(self) -> None:
+        for button, (_title, kind, _subtitle) in zip(self._nav_buttons, self.PAGES):
+            color = "#FFFFFF" if button.isChecked() else self._theme["sidebar_text"]
+            button.setIcon(ui_theme.nav_icon(kind, color))
+        for mode, button in self._theme_buttons.items():
+            color = "#FFFFFF" if button.isChecked() else self._theme["sidebar_text_muted"]
+            button.setIcon(ui_theme.nav_icon("moon" if mode == "dark" else "sun", color))
+
+    def _select_page(self, index: int) -> None:
+        if not 0 <= index < len(self.PAGES):
+            return
+        self._stack.setCurrentIndex(index)
+        self._nav_buttons[index].setChecked(True)
+        title, _kind, subtitle = self.PAGES[index]
+        self._page_title.setText(title)
+        self._page_subtitle.setText(subtitle)
+        self._refresh_icons()
+
+    def _set_theme(self, mode: str) -> None:
+        mode = ui_theme.normalize_mode(mode)
+        self._theme_mode = mode
+        self._theme = ui_theme.apply_theme(QApplication.instance(), mode)
+        self._apply_titlebar_theme()
+        self._settings.set("theme", mode)
+        self._theme_buttons[mode].setChecked(True)
+        self._refresh_icons()
+        self.status_panel.refresh_buttons()
+
+    def _apply_titlebar_theme(self) -> None:
+        """Windows 原生标题栏跟随深/浅主题。Match the native title bar to the theme."""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            hwnd = ctypes.c_void_p(int(self.winId()))
+            value = ctypes.c_int(1 if self._theme_mode == "dark" else 0)
+            dwmapi = ctypes.windll.dwmapi
+            for attribute in (20, 19):
+                result = dwmapi.DwmSetWindowAttribute(
+                    hwnd, ctypes.c_uint(attribute), ctypes.byref(value),
+                    ctypes.c_uint(ctypes.sizeof(value)),
+                )
+                if result == 0:
+                    break
+        except Exception:
+            pass
