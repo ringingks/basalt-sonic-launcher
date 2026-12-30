@@ -45,16 +45,16 @@ class BasaltLayout:
         return self.versions / tag
 
     def resolve_config_file(self) -> Path:
-        """配置文件解析：优先 config/basalt_config.json；不存在但主目录根部有
-        basalt_config.json（basalt 的默认落点）时用后者；都没有则返回 config/ 路径
-        作为待创建位置。Resolve the config path: prefer config/basalt_config.json;
-        fall back to a root-level basalt_config.json (basalt default location);
-        else return the config/ path as the place to create one."""
-        if self.config_file.exists():
-            return self.config_file
+        """配置文件解析：优先主目录根部 basalt_config.json（basalt 实际读写的文件），
+        不存在时用 config/basalt_config.json；都没有则返回 config/ 路径作为待
+        创建位置。Resolve the config path: prefer the root-level
+        basalt_config.json (basalt's real file); fall back to config/
+        basalt_config.json; else return the config/ path to create one."""
         legacy = self.root / "basalt_config.json"
         if legacy.exists():
             return legacy
+        if self.config_file.exists():
+            return self.config_file
         return self.config_file
 
 

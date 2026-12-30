@@ -29,6 +29,7 @@ from ..core.rootdir import (
     portable_default_root, root_kind, validate_root_target,
 )
 from ..supervisor import BasaltController, ControllerError, ServerState, StateEvent
+from ..supervisor.health import health_url, probe
 from ..updater.download import download_asset
 from ..updater.install import Installer
 from ..updater.releases import (
@@ -292,21 +293,36 @@ class StatusPanel(QWidget):
         self._state_display.setText(STATE_DISPLAY.get(state, state.value))
         self._hero.setProperty("state", state.value)
         _repolish(self._hero)
-        self._btn_start.setEnabled(state == ServerState.STOPPED)
-        self._btn_stop.setEnabled(state in (ServerState.STARTING, ServerState.RUNNING))
-        self._btn_restart.setEnabled(state in (ServerState.STARTING, ServerState.RUNNING))
+        running = self._probe_running()
+        self._btn_start.setEnabled(not running)
+        self._btn_stop.setEnabled(running)
+        # 重启按钮保持常可用：内部先停后启，任何状态下都安全。
+        # Restart stays always enabled: it stops then starts, safe in any state.
+        self._btn_restart.setEnabled(True)
         if state == ServerState.FAILED:
             self._btn_start.setToolTip(
-                "当前为 FAILED：先看「检查输出」与数据目录日志，处理后再启动 / "
-                "state is failed: inspect the output panel and logs before starting")
+                "当前为 FAILED：可直接重试；建议先看日志与「检查输出」 / "
+                "state is failed: retry allowed; inspect logs first")
         else:
             self._btn_start.setToolTip("")
-        running = state in (ServerState.STARTING, ServerState.RUNNING)
         self._btn_doctor.setEnabled(not running)
         self._btn_check.setEnabled(not running)
         self._version_label.setText(
             "当前版本 / installed: " + str(self._ctrl.installed_tag or "无 / none"))
         self.refresh_health()
+
+    def _probe_running(self) -> bool:
+        """状态机非 RUNNING 时用健康探针判断 basalt 是否实际在跑，
+        让异常退出后启停按钮恢复可操作，而不是锁死。
+        Probe health when the state machine says not running, so start/stop
+        recover after an unexpected exit instead of locking disabled."""
+        if self._ctrl.state in (ServerState.STARTING, ServerState.RUNNING):
+            return True
+        try:
+            snap = probe(health_url(self._ctrl.host, self._ctrl.port), timeout=0.5)
+            return bool(getattr(snap, "reachable", False))
+        except Exception:  # noqa: BLE001
+            return False
 
     def apply_event(self, event) -> None:
         self._detail_label.setText(str(getattr(event, "detail", "") or ""))
@@ -316,6 +332,11 @@ class StatusPanel(QWidget):
         state = self._ctrl.state
         if state in (ServerState.STARTING, ServerState.STOPPING):
             self._health_label.setText("等待 basalt 就绪… / waiting for basalt")
+            return
+        if state != ServerState.RUNNING and self._probe_running():
+            self._health_label.setText(
+                "服务实际在运行（状态机：" + state.value + "） / "
+                "actually running (state: " + state.value + ")")
             return
         if state != ServerState.RUNNING:
             self._health_label.setText("服务未运行 / service is not running")
@@ -351,11 +372,17 @@ class StatusPanel(QWidget):
         if self._ctrl.installed_tag is None:
             # 未安装版本时给可操作指引，而不是只丢一句错误。
             # Actionable guidance when no version is installed.
+            exe_name = "basalt.exe" if sys.platform == "win32" else "basalt"
+            root = self._ctrl.layout.root
             QMessageBox.information(
                 self, "无法启动 / cannot start",
-                "还没有安装任何 basalt 版本，没有可执行文件可拉起。\n"
-                "安装：到「更新」页点安装；若已手动解压 basalt：\n"
-                "放到 versions/<版本tag>/bin/（Windows 为 basalt.exe）。")
+                "没有识别到已安装的 basalt 版本：以下位置均没有可执行文件。\n"
+                "已查找位置:\n"
+                "  " + str(root / "versions" / "*" / "bin" / exe_name) + "\n"
+                "  " + str(root / "bin" / exe_name) + "\n"
+                "  " + str(root / exe_name) + "\n"
+                "安装：到「更新」页点安装；若已手动解压 basalt："
+                "把可执行文件放到上述任一位置。")
             return
         try:
             self._ctrl.start()
@@ -447,6 +474,8 @@ class ConfigPanel(QWidget):
         self._entry_widgets: dict[str, QWidget] = {}
         self._entry_group: QWidget | None = None
         self._data: dict = {}
+        self._dirty = False
+        self._loaded_hash: str | None = None
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
@@ -552,6 +581,11 @@ class ConfigPanel(QWidget):
         self._rebuild_entry_form()
         self._status_label.setText("已加载 / loaded: " + str(self._store.path))
         self._path_label.setText("引用配置 / using: " + str(self._store.path))
+        self._dirty = False
+        try:
+            self._loaded_hash = self._store.file_hash()
+        except Exception:  # noqa: BLE001
+            self._loaded_hash = None
 
     def _make_widget(self, fm, current):
         kind = fm.kind
@@ -595,11 +629,24 @@ class ConfigPanel(QWidget):
             if current is not None:
                 edit.setText(str(current))
             widget = edit
+        primary = widget if isinstance(widget, QLineEdit) else widget.findChild(QLineEdit)
+        if primary is not None:
+            primary.textChanged.connect(self._mark_dirty)
+        combo = widget if isinstance(widget, QComboBox) else widget.findChild(QComboBox)
+        if combo is not None:
+            combo.currentTextChanged.connect(self._mark_dirty)
+        chk = widget if isinstance(widget, QCheckBox) else widget.findChild(QCheckBox)
+        if chk is not None:
+            chk.toggled.connect(self._mark_dirty)
         note = fm.help or ""
         if fm.by_hand:
             note += " [by_hand：上游要求人工处理 / upstream marks this manual]"
         widget.setToolTip(note)
         return widget
+
+    def _mark_dirty(self, *_args) -> None:
+        """标记有未保存编辑，防自动重载覆盖用户输入 / mark unsaved edits."""
+        self._dirty = True
 
     def _collect(self, widgets: dict[str, QWidget]) -> dict:
         out: dict = {}
@@ -785,6 +832,18 @@ class ConfigPanel(QWidget):
             drifted = self._store.drift()
         except Exception:  # noqa: BLE001
             drifted = False
+        # 文件被外部改动且面板无未保存编辑时自动重载 / auto reload external change when clean
+        try:
+            cur = self._store.file_hash()
+        except Exception:  # noqa: BLE001
+            cur = None
+        if cur != self._loaded_hash:
+            if not self._dirty:
+                self.reload()
+            else:
+                self._status_label.setText(
+                    "配置文件被外部修改；面板有未保存编辑，请先保存或重载 / "
+                    "file changed externally; unsaved edits present")
         self._drift_banner.setVisible(drifted)
 
 
@@ -1238,18 +1297,29 @@ class SettingsPanel(QWidget):
 
 class LogPanel(QWidget):
     """
-    日志面板：应用日志环的只读视图。Read-only view of the app log ring.
+    日志面板：实时跟踪 basalt 进程日志（data/logs/basalt-*.log）；
+    basalt 尚未启动时退回显示启动器事件。Read-only view.
+    Log panel: tails the basalt process log (data/logs/basalt-*.log); falls
+    back to launcher events when basalt has never started. Read-only view.
     """
 
-    def __init__(self, ring: LogRing, parent: QWidget | None = None):
+    def __init__(self, ring: LogRing, ctrl=None, parent: QWidget | None = None):
         super().__init__(parent)
         self._ring = ring
+        self._ctrl = ctrl
+        self._log_path: Path | None = None
+        self._offset = 0
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(14)
         card, layout_body = _card(
-            "运行日志 / Application log", "启动器自身的日志（最近 200 条）。basalt 进程日志在 data/logs 下。",
+            "运行日志 / Run log",
+            "实时读取 basalt 进程输出（data/logs/basalt-*.log）；basalt 未启动时显示启动器事件。",
         )
+        self._path_label = QLabel("")
+        self._path_label.setObjectName("statusText")
+        self._path_label.setWordWrap(True)
+        layout_body.addWidget(self._path_label)
         self._view = QPlainTextEdit()
         self._view.setObjectName("console")
         self._view.setReadOnly(True)
@@ -1257,11 +1327,40 @@ class LogPanel(QWidget):
         layout_body.addWidget(self._view, 1)
         root.addWidget(card, 1)
         self._timer = QTimer(self)
-        self._timer.setInterval(2000)
+        self._timer.setInterval(1500)
         self._timer.timeout.connect(self._refresh)
         self._timer.start()
 
     def _refresh(self) -> None:
+        path = self._latest_log_path()
+        if path is not None:
+            if str(path) != str(self._log_path):
+                self._log_path = path
+                self._offset = 0
+                self._view.clear()
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return
+            if size < self._offset:
+                self._offset = 0  # 文件被重写 / file was rewritten
+                self._view.clear()
+            self._path_label.setText("日志文件 / log file: " + str(path))
+            if size <= self._offset:
+                return
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(self._offset)
+                    chunk = fh.read()
+                    self._offset = fh.tell()
+            except OSError:
+                return
+            if chunk:
+                self._view.appendPlainText(chunk.rstrip("\n"))
+            return
+        # basalt 日志还没产生：退回启动器事件 / no basalt log yet: launcher events
+        self._log_path = None
+        self._path_label.setText("basalt 尚未启动；显示启动器事件 / basalt not started; launcher events")
         try:
             snapshot = self._ring.snapshot()
         except Exception:  # noqa: BLE001
@@ -1269,6 +1368,22 @@ class LogPanel(QWidget):
         lines = ["[" + line.level + "] " + line.message for line in snapshot[-200:]]
         if lines:
             self._view.setPlainText(chr(10).join(lines))
+
+    def _latest_log_path(self) -> Path | None:
+        """当前或最近一次 basalt 日志文件 / current or latest basalt log file."""
+        if self._ctrl is None:
+            return None
+        cur = self._ctrl.current_log_path
+        if cur is not None and Path(cur).exists():
+            return Path(cur)
+        try:
+            logs = sorted(
+                self._ctrl.layout.data_dir.glob("logs/basalt-*.log"),
+                key=lambda p: p.stat().st_mtime,
+            )
+        except OSError:
+            return None
+        return logs[-1] if logs else None
 
 
 class MainWindow(QWidget):
@@ -1279,7 +1394,7 @@ class MainWindow(QWidget):
 
     PAGES = (
         ("状态 / Status", "status", "启停 basalt 并查看健康状态 / Start, stop and monitor basalt"),
-        ("配置 / Config", "config", "模型、server 与 engine 参数 / Models, server and engine settings"),
+        ("Basalt 配置中心 / Basalt Config Center", "config", "模型、server 与 engine 参数 / Models, server and engine settings"),
         ("更新 / Update", "update", "从 GitHub 官方发布获取新版本 / Official stable releases from GitHub"),
         ("设置 / Settings", "settings", "安装目录、退出策略与轮询参数 / Install root, quit policy and polling"),
         ("日志 / Log", "log", "启动器运行日志 / Launcher application log"),
@@ -1322,7 +1437,7 @@ class MainWindow(QWidget):
         self.config_panel = ConfigPanel(store, index, ctrl)
         self.update_panel = UpdatePanel(layout, app_state, ctrl, schedule)
         self.settings_panel = SettingsPanel(settings, layout, ctrl=ctrl, on_restart=on_restart)
-        self.log_panel = LogPanel(ring)
+        self.log_panel = LogPanel(ring, ctrl)
         self._stack = QStackedWidget()
         for panel in (self.status_panel, self.config_panel, self.update_panel,
                       self.settings_panel, self.log_panel):

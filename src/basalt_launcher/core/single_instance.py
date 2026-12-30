@@ -14,6 +14,18 @@ import os
 from pathlib import Path
 
 
+def default_lock_path() -> Path:
+    """机器级全局锁路径：与 basalt 主目录无关，不同解压目录也互斥。
+    Machine-global lock path: independent of the basalt root so copies
+    extracted to different directories still collide.
+    """
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return base / "basalt-launcher" / "launcher.lock"
+
+
 class SingleInstanceLock:
     """文件锁：acquire() 成功才允许继续；release() 或进程退出释放。
     File lock: acquire() must succeed to continue; release() or exit frees it."""

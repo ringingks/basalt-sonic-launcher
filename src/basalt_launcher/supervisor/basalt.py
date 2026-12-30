@@ -6,6 +6,7 @@ Basalt controller: start/stop serve, poll health, run doctor and config check.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -75,6 +76,7 @@ class BasaltController:
         self._stop_requested = False
         self._poll_thread: threading.Thread | None = None
         self._log_file = None
+        self._log_path: Path | None = None
         self.last_health = HealthSnapshot()
 
     # ---- 状态与事件 / state & events ----
@@ -98,15 +100,59 @@ class BasaltController:
 
     @property
     def installed_tag(self) -> str | None:
-        return self.app_state.get("installed_tag")
+        """登记簿为空时扫描版本目录自动识别并写回 / auto-detect when registry empty.
+
+        用户直接选用已有 basalt 主目录时 state.json 尚无 installed_tag，
+        但 versions/ 下可能已有下载好的版本；识别后写回登记簿，避免误报未安装。
+        When the user picks an existing basalt root, state.json may lack
+        installed_tag while versions/ already holds downloaded releases;
+        detect newest and persist so we don't report "not installed".
+        """
+        tag = self.app_state.get("installed_tag")
+        if tag is None:
+            tag = self._scan_installed_tag()
+            if tag is not None:
+                self.app_state.set("installed_tag", tag)
+        return tag
+
+    def _scan_installed_tag(self) -> str | None:
+        """扫描 versions/ 下含可执行文件的目录，按版本号自然排序取最新。
+        Scan versions/ for dirs holding the executable; newest tag wins.
+        """
+        try:
+            dirs = [p for p in self.layout.versions.iterdir() if p.is_dir()]
+        except OSError:
+            dirs = []  # versions/ 不存在也要走布局兜底 / fall through to layout fallback
+        name = "basalt.exe" if IS_WINDOWS else "basalt"
+        cands = [p for p in dirs if (p / "bin" / name).exists()]
+        if not cands:
+            # 布局兜底：根目录下 bin/ 或直接根目录也认 / also accept root/bin and root
+            for cand in (self.layout.root / "bin" / name, self.layout.root / name):
+                if cand.exists():
+                    return self.layout.root.name
+            return None
+
+        def _key(p: Path):
+            # 数字段与字符串段分域比较，避免 int/str 混比 / split-domain natural sort
+            return [
+                (0, int(x)) if x.isdigit() else (1, x) for x in re.split(r"(\d+)", p.name)
+            ]
+
+        return sorted(cands, key=_key)[-1].name
 
     def exe_path(self) -> Path | None:
         tag = self.installed_tag
         if not tag:
             return None
         name = "basalt.exe" if IS_WINDOWS else "basalt"
-        path = self.layout.version_dir(tag) / "bin" / name
-        return path if path.exists() else None
+        for cand in (
+            self.layout.version_dir(tag) / "bin" / name,
+            self.layout.root / "bin" / name,
+            self.layout.root / name,
+        ):
+            if cand.exists():
+                return cand
+        return None
 
     # ---- 启动 / start ----
 
@@ -119,7 +165,19 @@ class BasaltController:
             raise ControllerError("basalt 已在运行或正在切换 / already running or transitioning")
         exe = self.exe_path()
         if exe is None:
-            raise ControllerError("未安装版本或版本目录缺少可执行文件 / no installed version")
+            # 报错附期望的完整可执行文件路径，便于按路径排查目录布局。
+            # Error carries the expected full exe path for layout troubleshooting.
+            name = "basalt.exe" if IS_WINDOWS else "basalt"
+            root = self.layout.root
+            # 报错列出全部可接受落点，不再用未替换的占位符 / list every accepted location
+            raise ControllerError(
+                "未识别到已安装版本 / no installed version\n"
+                "已查找（按序）: \n"
+                "  " + str(root / "versions" / "*" / "bin" / name) + "\n"
+                "  " + str(root / "bin" / name) + "\n"
+                "  " + str(root / name) + "\n"
+                "请从「更新」页安装，或把可执行文件放到上述任一位置。"
+            )
         config = self.layout.resolve_config_file()
         if not config.exists():
             raise ControllerError("配置文件不存在 / config file missing: " + str(config))
@@ -131,6 +189,7 @@ class BasaltController:
         log_dir = self.layout.data_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / ("basalt-" + time.strftime("%Y%m%d-%H%M%S") + ".log")
+        self._log_path = log_path
         self._log_file = open(log_path, "a", encoding="utf-8")
         self._stop_requested = False
         self._machine.transition(ServerState.STARTING, "starting " + str(self.installed_tag))
@@ -214,6 +273,11 @@ class BasaltController:
             except OSError:
                 pass
             self._log_file = None
+
+    @property
+    def current_log_path(self) -> Path | None:
+        """当前或最近一次 basalt 进程的日志文件路径 / path of current or latest basalt log."""
+        return self._log_path
 
     # ---- 工具命令 / tool commands ----
 

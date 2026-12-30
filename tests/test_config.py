@@ -97,16 +97,19 @@ class ConfigStoreTest(unittest.TestCase):
 
 
 class ResolveConfigFileTest(unittest.TestCase):
-    """配置文件回退解析：config/ 优先，主目录根部 basalt_config.json 兜底。
-    Config resolution: config/ wins; a root-level basalt_config.json is the fallback."""
+    """配置文件解析：主目录根部 basalt_config.json 优先（basalt 实际落点），
+    config/basalt_config.json 兜底。
+    Config resolution: root-level basalt_config.json wins (basalt's real file);
+    config/basalt_config.json is the fallback."""
 
-    def test_prefers_config_dir(self):
+    def test_root_wins_when_both_exist(self):
+        # 两处都有文件时主目录优先 / root wins when both exist
         with tempfile.TemporaryDirectory() as tmp:
             layout = BasaltLayout.standard(tmp)
             layout.config_dir.mkdir()
             layout.config_file.write_text("{}", encoding="utf-8")
             (layout.root / "basalt_config.json").write_text("{}", encoding="utf-8")
-            self.assertEqual(layout.resolve_config_file(), layout.config_file)
+            self.assertEqual(layout.resolve_config_file(), layout.root / "basalt_config.json")
 
     def test_falls_back_to_root_level(self):
         with tempfile.TemporaryDirectory() as tmp:

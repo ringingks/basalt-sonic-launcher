@@ -190,7 +190,9 @@ def run() -> int:
     # 单实例双保险：文件级互斥锁（QLocalServer 管道在个别环境会失效）。
     # Single-instance belt-and-braces: file mutex (QLocalServer can fail).
     from basalt_launcher.core.single_instance import SingleInstanceLock
-    file_lock = SingleInstanceLock(settings.path.parent / "launcher.lock")
+    from basalt_launcher.core.single_instance import default_lock_path
+    # 锁放机器级全局路径：换解压目录不再绕过互斥 / machine-global: different extract dirs collide
+    file_lock = SingleInstanceLock(default_lock_path())
     if not file_lock.acquire():
         QMessageBox.warning(
             None, "启动器已在运行 / already running",
