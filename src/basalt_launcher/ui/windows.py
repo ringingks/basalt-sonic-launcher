@@ -17,7 +17,7 @@ from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIntValidator
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout,
-    QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
     QScrollArea, QSpinBox, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -641,21 +641,15 @@ class ConfigPanel(QWidget):
         models_layout = QHBoxLayout(models_tab)
         models_layout.setContentsMargins(0, 0, 0, 0)
         models_layout.setSpacing(12)
-        left_card, left_layout = _card(
-            "模型列表 / Models", "选中一个条目；条目字段在右侧编辑器中修改。"
-        )
+        # 左列不再显示卡片标题（页签已有同名标题）；按钮竖排适配窄列。
+        # Left column: no card title (tab repeats it); buttons stacked for narrow width.
+        left_card, left_layout = _card()
         self._model_list = QListWidget()
         left_layout.addWidget(self._model_list, 1)
-        row = QHBoxLayout()
-        row.setSpacing(8)
         btn_add = QPushButton("添加 / Add")
         btn_remove = QPushButton("移除 / Remove")
-        btn_add_manual = QPushButton("手填 / manual")
-        btn_add_manual.setObjectName("ghostButton")
-        row.addWidget(btn_add)
-        row.addWidget(btn_remove)
-        row.addWidget(btn_add_manual)
-        left_layout.addLayout(row)
+        left_layout.addWidget(btn_add)
+        left_layout.addWidget(btn_remove)
         models_layout.addWidget(left_card, 1)
         # 条目编辑器：完全接管 models[] 条目字段，展开开关仅作用本卡。
         # Entry editor: fully owns models[] entry fields; expand toggle scoped here.
@@ -683,7 +677,7 @@ class ConfigPanel(QWidget):
         btn_entry_mode.toggled.connect(self._set_entry_simple)
         entry_mode_row.addWidget(btn_entry_mode)
         entry_layout.addLayout(entry_mode_row)
-        models_layout.addWidget(entry_card, 2)
+        models_layout.addWidget(entry_card, 4)
         tabs.addTab(models_tab, "模型列表 / Models")
         right_card, right_layout = _card(
             "配置字段 / Fields",
@@ -728,7 +722,6 @@ class ConfigPanel(QWidget):
         bottom.addWidget(btn_save)
         root.addLayout(bottom)
         btn_add.clicked.connect(self._add_model)
-        btn_add_manual.clicked.connect(self._add_model_manual)
         btn_remove.clicked.connect(self._remove_model)
         btn_reload.clicked.connect(self.reload)
         btn_save.clicked.connect(self.save)
@@ -926,38 +919,14 @@ class ConfigPanel(QWidget):
     # ---- 模型增删 / model add & remove ----
 
     def _add_model(self) -> None:
-        """添加模型：文件选择器自动填路径，别名默认取文件名。
-        Add a model: the file picker fills the path; alias defaults to the file stem."""
-        start = str(self._store.layout.models_dir)
-        path, _sel = QFileDialog.getOpenFileName(
-            self, "选择模型文件 / choose model file", start,
-            "模型文件 / model files (*.basalt *.gguf *.safetensors *.bin);;所有文件 / all files (*)")
-        if not path:
-            return
-        self._finish_add_model(path)
-
-    def _add_model_manual(self) -> None:
-        """手填路径兜底（老流程）。Manual path entry fallback (legacy flow)."""
-        path, ok = QInputDialog.getText(self, "添加模型 / add model",
-                                        ".basalt 文件路径 / path to .basalt file:")
-        if not ok or not path.strip():
-            return
-        self._finish_add_model(path.strip())
-
-    def _finish_add_model(self, path: str) -> None:
-        stem = Path(path).stem
-        alias, ok2 = QInputDialog.getText(self, "添加模型 / add model",
-                                          "别名（可留空）/ alias (may be empty):",
-                                          QLineEdit.Normal, stem)
-        if not ok2:
-            return
-        entry: dict = {"model": path.strip()}
-        if alias.strip():
-            entry["alias"] = alias.strip()
+        """添加模型：追加空条目，具体字段由右侧编辑器填写。
+        Add a model: append an empty entry; fields filled in the right-hand editor."""
         data = self._store.load()
-        data.setdefault("models", []).append(entry)
+        models = data.setdefault("models", [])
+        models.append({"model": ""})
         self._store.save(data, reason="add model")
         self.reload()
+        self._model_list.setCurrentRow(self._model_list.count() - 1)
 
     def _browse_path(self, edit: QLineEdit) -> None:
         """路径字段旁的「…」按钮：选文件写回输入框。
