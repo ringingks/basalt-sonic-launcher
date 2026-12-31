@@ -637,8 +637,12 @@ class ConfigPanel(QWidget):
         # 双页签：模型列表与字段表单分开，避免横向挤压导致按钮截字。
         # Two tabs: models list and field forms separated; avoids cramped truncation.
         tabs = QTabWidget()
+        models_tab = QWidget()
+        models_layout = QHBoxLayout(models_tab)
+        models_layout.setContentsMargins(0, 0, 0, 0)
+        models_layout.setSpacing(12)
         left_card, left_layout = _card(
-            "模型列表 / Models", "选中一个条目后管理下方按钮；条目字段在「配置字段」页签编辑。"
+            "模型列表 / Models", "选中一个条目；条目字段在右侧编辑器中修改。"
         )
         self._model_list = QListWidget()
         left_layout.addWidget(self._model_list, 1)
@@ -652,10 +656,38 @@ class ConfigPanel(QWidget):
         row.addWidget(btn_remove)
         row.addWidget(btn_add_manual)
         left_layout.addLayout(row)
-        tabs.addTab(left_card, "模型列表 / Models")
+        models_layout.addWidget(left_card, 1)
+        # 条目编辑器：完全接管 models[] 条目字段，展开开关仅作用本卡。
+        # Entry editor: fully owns models[] entry fields; expand toggle scoped here.
+        entry_card, entry_layout = _card(
+            "条目编辑器 / Entry", "选中 models[] 条目的全部字段；展开开关仅影响本卡。"
+        )
+        self._entry_scroll = QScrollArea()
+        self._entry_scroll.setWidgetResizable(True)
+        self._entry_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._entry_host = QWidget()
+        self._entry_host.setObjectName("formHost")
+        self._entry_host_layout = QVBoxLayout(self._entry_host)
+        self._entry_host_layout.setContentsMargins(0, 0, 4, 0)
+        self._entry_host_layout.setSpacing(12)
+        self._entry_scroll.setWidget(self._entry_host)
+        entry_layout.addWidget(self._entry_scroll, 1)
+        entry_mode_row = QHBoxLayout()
+        entry_mode_row.setSpacing(8)
+        entry_mode_row.addStretch(1)
+        self._entry_simple = True
+        btn_entry_mode = QPushButton("展开字段 / expanded")
+        btn_entry_mode.setObjectName("ghostButton")
+        btn_entry_mode.setCheckable(True)
+        btn_entry_mode.setToolTip("展开条目全部字段；默认简视 / expand all entry fields; simple by default")
+        btn_entry_mode.toggled.connect(self._set_entry_simple)
+        entry_mode_row.addWidget(btn_entry_mode)
+        entry_layout.addLayout(entry_mode_row)
+        models_layout.addWidget(entry_card, 2)
+        tabs.addTab(models_tab, "模型列表 / Models")
         right_card, right_layout = _card(
             "配置字段 / Fields",
-            "server{}、engine{} 与 models[] 条目的字段来自 flags.toml 元数据。默认简视常用字段，底部可展开。",
+            "server{} 与 engine{} 全局字段来自 flags.toml 元数据；models[] 条目在「模型列表」页签编辑。默认简视常用字段，底部可展开。",
         )
         self._form_scroll = QScrollArea()
         self._form_scroll.setWidgetResizable(True)
@@ -667,6 +699,19 @@ class ConfigPanel(QWidget):
         self._form_layout.setSpacing(12)
         self._form_scroll.setWidget(self._form_host)
         right_layout.addWidget(self._form_scroll, 1)
+        # 「显示全部字段」仅对配置字段页签生效，置于该页签内底部。
+        # "show all" only applies to the Fields tab; placed inside it.
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        mode_row.addStretch(1)
+        self._simple = True
+        btn_mode = QPushButton("显示全部字段 / show all")
+        btn_mode.setObjectName("ghostButton")
+        btn_mode.setCheckable(True)
+        btn_mode.setToolTip("勾选展开 flags.toml 全部字段；默认简视 / expand every field; simple by default")
+        btn_mode.toggled.connect(self._set_simple_mode)
+        mode_row.addWidget(btn_mode)
+        right_layout.addLayout(mode_row)
         tabs.addTab(right_card, "配置字段 / Fields")
         root.addWidget(tabs, 1)
         bottom = QHBoxLayout()
@@ -675,13 +720,6 @@ class ConfigPanel(QWidget):
         self._status_label.setObjectName("statusText")
         self._status_label.setWordWrap(True)
         bottom.addWidget(self._status_label, 1)
-        self._simple = True
-        btn_mode = QPushButton("显示全部字段 / show all")
-        btn_mode.setObjectName("ghostButton")
-        btn_mode.setCheckable(True)
-        btn_mode.setToolTip("勾选展开 flags.toml 全部字段；默认简视 / expand every field; simple by default")
-        btn_mode.toggled.connect(self._set_simple_mode)
-        bottom.addWidget(btn_mode)
         btn_reload = QPushButton("重新加载 / Reload")
         btn_reload.setObjectName("ghostButton")
         btn_save = QPushButton("保存 / Save")
@@ -846,9 +884,6 @@ class ConfigPanel(QWidget):
 
     def _rebuild_entry_form(self) -> None:
         if self._entry_group is not None:
-            idx = self._form_layout.indexOf(self._entry_group)
-            if idx >= 0:
-                self._form_layout.removeWidget(self._entry_group)
             self._entry_group.setParent(None)
             self._entry_group.deleteLater()
             self._entry_group = None
@@ -865,11 +900,16 @@ class ConfigPanel(QWidget):
                 continue
             widget = self._make_widget(fm, entry_data.get(name))
             self._entry_widgets[name] = widget
-            if self._simple and name not in SIMPLE_ENTRY:
+            if self._entry_simple and name not in SIMPLE_ENTRY:
                 continue
             form.addRow(fm.label, widget)
-        insert_at = max(self._form_layout.count() - 1, 0)
-        self._form_layout.insertWidget(insert_at, group)
+        while self._entry_host_layout.count():
+            old_item = self._entry_host_layout.takeAt(0)
+            old_widget = old_item.widget()
+            if old_widget is not None:
+                old_widget.setParent(None)
+                old_widget.deleteLater()
+        self._entry_host_layout.addWidget(group, 1)
         self._entry_group = group
 
     def _clear_form(self) -> None:
@@ -969,6 +1009,11 @@ class ConfigPanel(QWidget):
         data = self._data or {}
         self._rebuild_server_form(data.get("server") or {})
         self._rebuild_engine_form(data.get("engine") or {})
+
+    def _set_entry_simple(self, show_all: bool) -> None:
+        """条目编辑器简视 ↔ 全量：仅重建模型列表页签内的条目表单。
+        Entry editor simple ↔ full toggle; rebuilds entry form in Models tab only."""
+        self._entry_simple = not show_all
         self._rebuild_entry_form()
 
     def _check_drift(self) -> None:
