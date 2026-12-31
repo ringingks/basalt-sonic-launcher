@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+
+from ..core.nospawn import no_console_kwargs
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -173,7 +175,8 @@ class ProcessTreeManager:
     def _taskkill(pid: int) -> None:
         try:
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=15)
+                           capture_output=True, timeout=15,
+                           **no_console_kwargs())
         except Exception:  # noqa: BLE001
             pass
 

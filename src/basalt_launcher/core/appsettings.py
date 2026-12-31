@@ -94,6 +94,7 @@ DEFAULTS: dict[str, Any] = {
     "stop_on_exit": False,   # 退出面板时是否顺带停止 basalt。Stop basalt on quit.
     "startup_timeout_sec": 120,
     "poll_interval_sec": 2,
+    "engine_poll_interval_sec": 3,
     "theme": "dark",         # 界面主题：dark / light。UI theme.
 }
 

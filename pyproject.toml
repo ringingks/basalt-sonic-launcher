@@ -1,6 +1,6 @@
 [project]
 name = "basalt-launcher"
-version = "0.3.0"
+version = "0.3.3.5"
 description = "Windows desktop launcher & manager for the Basalt local LLM inference engine (process supervision, config management, update detection & install)"
 requires-python = ">=3.11"
 dependencies = [

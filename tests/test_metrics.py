@@ -10,7 +10,6 @@ from basalt_launcher.core.metrics import (
     dir_size_bytes,
     disk_free_total_gb,
     process_rss_mb,
-    process_vram_mb,
 )
 
 
@@ -24,11 +23,6 @@ class MetricsTest(unittest.TestCase):
     def test_rss_bad_pid(self):
         self.assertIsNone(process_rss_mb(0))
         self.assertIsNone(process_rss_mb(999999999))
-
-    def test_vram_non_windows(self):
-        if sys.platform == "win32":
-            self.skipTest("windows-only path")
-        self.assertIsNone(process_vram_mb(os.getpid()))
 
     def test_dir_size_and_cache(self):
         with tempfile.TemporaryDirectory() as td:

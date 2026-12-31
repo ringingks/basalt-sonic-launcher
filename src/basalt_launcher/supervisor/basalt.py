@@ -11,6 +11,8 @@ import subprocess
 import sys
 import threading
 import time
+
+from ..core.nospawn import no_console_kwargs
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -295,7 +297,8 @@ class BasaltController:
         try:
             proc = subprocess.run([str(exe)] + args, capture_output=True,
                                   timeout=timeout, cwd=str(self.layout.root),
-                                  env={**os.environ, **self.extra_env})
+                                  env={**os.environ, **self.extra_env},
+                                  **no_console_kwargs())
         except subprocess.TimeoutExpired:
             return ToolResult(code=None, output="超时 / timeout")
         out = (proc.stdout or b"").decode("utf-8", errors="replace")

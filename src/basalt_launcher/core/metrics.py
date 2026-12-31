@@ -1,5 +1,7 @@
-"""系统资源指标采集：basalt 进程 RAM / 显存、目录占用与盘符余量。
-System resource metrics: basalt process RAM / VRAM, directory size, disk free.
+"""系统资源指标采集：进程 RAM、系统内存、目录占用与盘符余量。
+显存改由 basalt api/state/stream 提供（webui_stats.fetch_system_state）。
+System resource metrics: process RSS, system memory, dir size, disk free.
+VRAM now comes from basalt api/state/stream (webui_stats.fetch_system_state).
 
 所有函数失败软返回 None，UI 显示 N/A，绝不向上抛异常。
 All functions fail soft (None on failure); UI shows N/A; never raise upward.
@@ -8,7 +10,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -64,41 +65,6 @@ def process_rss_mb(pid: int) -> float | None:
     return None
 
 
-_VRAM_CACHE: tuple[float, dict] = (0.0, {})
-
-
-def process_vram_mb(pid: int) -> float | None:
-    """NVIDIA 显存占用（MB）：nvidia-smi 查询并缓存 10 秒；无 N 卡或失败返回 None。
-    NVIDIA VRAM in MB via nvidia-smi, cached 10s; None without NVIDIA or on failure."""
-    if pid <= 0 or sys.platform != "win32":
-        return None
-    now = time.time()
-    if now - _VRAM_CACHE[0] > 10:
-        table: dict = {}
-        try:
-            out = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-compute-apps=pid,used_memory",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            for line in out.stdout.splitlines():
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) == 2:
-                    try:
-                        table[int(parts[0])] = float(parts[1])
-                    except ValueError:
-                        continue
-        except Exception:  # noqa: BLE001
-            table = {}
-        _VRAM_CACHE[:] = (now, table)
-    return _VRAM_CACHE[1].get(pid)
-
-
 _DIR_CACHE: dict = {}
 
 
@@ -134,3 +100,6 @@ def disk_free_total_gb(path: Path) -> tuple[float, float] | None:
         return usage.free / 1024**3, usage.total / 1024**3
     except OSError:
         return None
+
+
+

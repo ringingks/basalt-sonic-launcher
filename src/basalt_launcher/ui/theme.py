@@ -203,6 +203,11 @@ QFrame#heroCard[state="failed"] {
 QLabel#heroCaption { color: rgba(255, 255, 255, 0.78); font-size: 11px; font-weight: 600; letter-spacing: 1px; }
 QLabel#heroState { color: #FFFFFF; font-size: 26px; font-weight: 700; }
 QLabel#heroDetail { color: rgba(255, 255, 255, 0.88); font-size: 12px; }
+QFrame#webuiPanel { background: #0D1117; border: 1px solid #21262D; border-radius: 10px; }
+QLabel#webuiHead { color: #7D8590; font-size: 10px; letter-spacing: 1px; }
+QLabel#webuiNum { color: #E6EDF3; font-size: 24px; font-weight: 700; }
+QLabel#webuiUnit { color: #7D8590; font-size: 10px; }
+QLabel#webuiSub { color: #7D8590; font-size: 9px; }
 QLabel#heroHealth { color: rgba(255, 255, 255, 0.92); font-size: 12px; font-weight: 500; }
 QLabel#heroDot { color: #FFFFFF; font-size: 14px; }
 
@@ -397,6 +402,14 @@ def _draw_nav(kind: str, painter: QPainter, color: QColor) -> None:
         painter.drawRoundedRect(QRectF(4, 3, 16, 18), 2, 2)
         for y, x2 in ((8, 16), (12, 16), (16, 13)):
             painter.drawLine(QPointF(8, y), QPointF(x2, y))
+    elif kind == "check":
+        # 自检图标：圆圈 + 对勾 / circle with a check mark
+        painter.drawEllipse(QPointF(12, 12), 8.0, 8.0)
+        path = QPainterPath()
+        path.moveTo(8.2, 12.2)
+        path.lineTo(11.0, 15.0)
+        path.lineTo(16.0, 9.2)
+        painter.drawPath(path)
     elif kind == "moon":
         outer = QPainterPath()
         outer.addEllipse(QRectF(4, 3, 16, 18))

@@ -25,12 +25,8 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import ConfigStore, FlagIndex
 from ..core import AppState, BasaltLayout, LogRing, RootError, RootSwitchCancelled
-from ..core.metrics import (
-    dir_size_bytes,
-    disk_free_total_gb,
-    process_rss_mb,
-    process_vram_mb,
-)
+from ..core.webui_stats import fetch_system_state
+from .enginepanel import EngineMetricsPanel, UsedBar
 from ..core.rootdir import (
     check_disk_space, copy_root_data, ensure_writable_dir, format_bytes,
     portable_default_root, root_kind, validate_root_target,
@@ -191,15 +187,6 @@ STATE_DISPLAY = {
 }
 
 
-def _fmt_bytes(n: float) -> str:
-    """字节数人类可读 / human-readable byte formatting."""
-    for unit in ("B", "KB", "MB", "GB"):
-        if abs(n) < 1024.0:
-            return f"{n:.1f} {unit}"
-        n /= 1024.0
-    return f"{n:.1f} TB"
-
-
 class StatusPanel(QWidget):
     """
     状态面板：启停控制、健康信息、doctor 与 config check 输出。
@@ -207,11 +194,12 @@ class StatusPanel(QWidget):
     """
 
     def __init__(self, ctrl: BasaltController, layout: BasaltLayout,
-                 store: ConfigStore, parent: QWidget | None = None):
+                 store: ConfigStore, settings=None, parent: QWidget | None = None):
         super().__init__(parent)
         self._ctrl = ctrl
         self._layout = layout
         self._store = store
+        self._settings = settings
         self._threads: list = []
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -234,26 +222,47 @@ class StatusPanel(QWidget):
         top.addWidget(caption)
         top.addStretch(1)
         hero.addLayout(top)
-        self._state_display = QLabel("已停止 / Stopped")
-        self._state_display.setObjectName("heroState")
-        hero.addWidget(self._state_display)
         self._state_label = QLabel("stopped")
         self._state_label.setVisible(False)
         self._metrics: dict = {}
         self._metrics_at: dict = {}
+        body = QHBoxLayout()
+        body.setSpacing(24)
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        self._state_display = QLabel("已停止 / Stopped")
+        self._state_display.setObjectName("heroState")
+        left.addWidget(self._state_display)
         self._detail_label = QLabel("")
         self._detail_label.setObjectName("heroDetail")
         self._detail_label.setWordWrap(True)
-        hero.addWidget(self._detail_label)
-        self._metrics_label = QLabel("")
-        self._metrics_label.setObjectName("heroDetail")
-        self._metrics_label.setVisible(False)
-        hero.addWidget(self._metrics_label)
+        left.addWidget(self._detail_label)
         self._health_label = QLabel("")
         self._health_label.setObjectName("heroHealth")
         self._health_label.setWordWrap(True)
-        hero.addWidget(self._health_label)
+        left.addWidget(self._health_label)
+        body.addLayout(left)
+        body.addStretch(1)
+        # 右列：内存/显存全量已用条（空轨=余量） / right column: used bars
+        self._bars_wrap = QWidget()
+        bars_box = QVBoxLayout(self._bars_wrap)
+        bars_box.setContentsMargins(0, 0, 0, 0)
+        bars_box.setSpacing(6)
+        self._mem_label = QLabel("")
+        self._mem_label.setObjectName("heroDetail")
+        self._mem_bar = UsedBar()
+        self._vram_label = QLabel("")
+        self._vram_label.setObjectName("heroDetail")
+        self._vram_bar = UsedBar()
+        for x in (self._mem_label, self._mem_bar, self._vram_label, self._vram_bar):
+            bars_box.addWidget(x)
+        self._bars_wrap.setMaximumWidth(300)
+        body.addWidget(self._bars_wrap)
+        hero.addLayout(body)
         root.addWidget(self._hero)
+        # 引擎指标面板（basalt webui 风格） / engine metrics panel
+        self._engine = EngineMetricsPanel(ctrl, self._settings)
+        root.addWidget(self._engine)
 
         controls_card, controls_layout = _card(
             "控制 / Controls", "启动、停止与运行检查 / Start, stop and diagnostics"
@@ -274,36 +283,14 @@ class StatusPanel(QWidget):
         buttons.addWidget(self._btn_console)
         buttons.addStretch(1)
         controls_layout.addLayout(buttons)
-        checks = QHBoxLayout()
-        checks.setSpacing(8)
-        self._btn_doctor = QPushButton("doctor")
-        self._btn_doctor.setObjectName("ghostButton")
-        self._btn_doctor.setToolTip("运行 basalt doctor，检查驱动与运行环境 / check drivers and runtime")
-        self._btn_check = QPushButton("config check")
-        self._btn_check.setObjectName("ghostButton")
-        self._btn_check.setToolTip("运行 basalt config check，检查当前配置 / validate the current config")
-        checks.addWidget(self._btn_doctor)
-        checks.addWidget(self._btn_check)
-        checks.addStretch(1)
-        controls_layout.addLayout(checks)
+        self._output_sink: Callable[[str], None] | None = None
         root.addWidget(controls_card)
-
-        output_card, output_layout = _card(
-            "检查输出 / Output", "doctor 与 config check 的 stdout / stderr 会显示在这里。"
-        )
-        self._output = QPlainTextEdit()
-        self._output.setObjectName("console")
-        self._output.setReadOnly(True)
-        self._output.setMaximumBlockCount(2000)
-        self._output.setMinimumHeight(150)
-        output_layout.addWidget(self._output, 1)
-        root.addWidget(output_card, 1)
 
         self._btn_toggle.clicked.connect(self._toggle_start_stop)
         self._btn_restart.clicked.connect(self._restart)
         self._btn_console.clicked.connect(self._open_console)
-        self._btn_doctor.clicked.connect(self._doctor)
-        self._btn_check.clicked.connect(self._check_config)
+        self._probe_cache: tuple = (0.0, False)
+        self._probe_busy = False
         self._timer = QTimer(self)
         self._timer.setInterval(2000)
         self._timer.timeout.connect(self.refresh_health)
@@ -326,12 +313,10 @@ class StatusPanel(QWidget):
         self._btn_restart.setEnabled(True)
         if state == ServerState.FAILED:
             self._btn_toggle.setToolTip(
-                "当前为 FAILED：可直接重试；建议先看日志与「检查输出」 / "
+                "当前为 FAILED：可直接重试；建议先看日志与「自检」页 / "
                 "state is failed: retry allowed; inspect logs first")
         else:
             self._btn_toggle.setToolTip("")
-        self._btn_doctor.setEnabled(not running)
-        self._btn_check.setEnabled(not running)
         self._version_label.setText(
             "当前版本 / installed: " + str(self._ctrl.installed_tag or "无 / none"))
         self.refresh_health()
@@ -353,42 +338,52 @@ class StatusPanel(QWidget):
         self._detail_label.setText(str(getattr(event, "detail", "") or ""))
         self.refresh_buttons()
 
+    def _fetch_basalt_state(self) -> dict | None:
+        """拉取 basalt api/state/stream 系统资源事件，失败软返回 None。
+        Fetch system-resource event from basalt api/state/stream; None on failure."""
+        try:
+            url = (
+                "http://" + self._ctrl.host + ":" + str(self._ctrl.port)
+                + "/api/state/stream"
+            )
+            return fetch_system_state(url, timeout=1.5)
+        except Exception:  # noqa: BLE001
+            return None
+
     def _refresh_metrics(self) -> None:
-        """指标行：RAM 5s / 显存 10s / 盘符 10s / 目录占用 60s 节奏采集；未运行时隐藏。
-        Metrics row: RAM 5s, VRAM 10s, disk 10s, dir size 60s; hidden when not running."""
-        pid = self._ctrl.process_pid
-        if pid is None or not self._probe_running():
-            self._metrics_label.setVisible(False)
+        """右列条：内存/显存全量已用，节奏 5s/10s；未运行时隐藏右列与面板。
+        Right-column bars: system mem/VRAM used, 5s/10s cadence; hidden when stopped."""
+        running = self._probe_running()
+        self._bars_wrap.setVisible(running)
+        if not running:
             return
-        self._metrics_label.setVisible(True)
         now = time.time()
         at = self._metrics_at
         got = self._metrics
-        if now - at.get("ram", 0.0) >= 5:
-            at["ram"] = now
-            got["ram"] = process_rss_mb(pid)
-        if now - at.get("vram", 0.0) >= 10:
-            at["vram"] = now
-            got["vram"] = process_vram_mb(pid)
-        if now - at.get("disk", 0.0) >= 10:
-            at["disk"] = now
-            got["disk"] = disk_free_total_gb(self._ctrl.layout.root)
-        if now - at.get("dir", 0.0) >= 60:
-            at["dir"] = now
-            got["dir"] = dir_size_bytes(self._ctrl.layout.root)
-        ram = got.get("ram")
-        vram = got.get("vram")
-        size = got.get("dir")
-        free_total = got.get("disk")
-        parts = [
-            "Mem " + (_fmt_bytes(ram * 1024 * 1024) if ram else "N/A"),
-            "VRAM " + (_fmt_bytes(vram * 1024 * 1024) if vram else "N/A"),
-        ]
-        if size is not None:
-            parts.append("磁盘占用 " + _fmt_bytes(size))
-        if free_total is not None:
-            parts.append("余 " + _fmt_bytes(free_total[0] * 1024**3))
-        self._metrics_label.setText(" · ".join(parts))
+        if now - at.get("api", 0.0) >= 5:
+            at["api"] = now
+            got["api"] = self._fetch_basalt_state()
+        state = got.get("api") or {}
+        # 内存优先 basalt api/state/stream，缺失时退回本地系统读数。
+        # Prefer basalt state stream for mem; fall back to local readings.
+        mem_used = state.get("mem_used")
+        mem_total = state.get("mem_total")
+        vram_used = state.get("vram_used")
+        vram_total = state.get("vram_total")
+        if mem_used is not None and mem_total:
+            self._mem_label.setText(
+                f"内存已用 {mem_used:.1f}/{mem_total:.1f} GB（余 {mem_total - mem_used:.1f} GB）")
+            self._mem_bar.set_frac(mem_used / mem_total)
+        else:
+            self._mem_label.setText("内存已用 N/A")
+            self._mem_bar.set_frac(0.0)
+        if vram_used is not None and vram_total:
+            self._vram_label.setText(
+                f"显存已用 {vram_used:.1f}/{vram_total:.1f} GB（余 {vram_total - vram_used:.1f} GB）")
+            self._vram_bar.set_frac(vram_used / vram_total)
+        else:
+            self._vram_label.setText("显存已用 N/A（basalt 未上报）")
+            self._vram_bar.set_frac(0.0)
 
     def refresh_health(self) -> None:
         self._refresh_metrics()
@@ -479,7 +474,7 @@ class StatusPanel(QWidget):
             self._ctrl.start()
             return True
         run_async(task, lambda _r: self.refresh_buttons(),
-                  lambda err: self._output.appendPlainText("重启失败 / restart failed: " + err),
+                  lambda err: (self._output_sink or (lambda _t: None))("重启失败 / restart failed: " + err),
                   self._threads)
 
     def _open_console(self) -> None:
@@ -487,6 +482,85 @@ class StatusPanel(QWidget):
         server = (data or {}).get("server") or {}
         port = server.get("web-port") or self._config_port()
         QDesktopServices.openUrl("http://" + self._ctrl.host + ":" + str(port) + "/")
+
+class CheckPanel(QWidget):
+    """
+    自检页：doctor 与 config check 按钮及其输出。
+    Check page: doctor and config check buttons plus their stdout/stderr.
+    """
+
+    def __init__(self, ctrl, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._ctrl = ctrl
+        self._threads: list = []
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+        card, layout_body = _card(
+            "自检 / Check", "运行 basalt doctor 与 config check；stdout / stderr 显示在下方。"
+        )
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self._btn_doctor = QPushButton("doctor")
+        self._btn_doctor.setObjectName("ghostButton")
+        self._btn_doctor.setToolTip("运行 basalt doctor，检查驱动与运行环境 / check drivers and runtime")
+        self._btn_check = QPushButton("config check")
+        self._btn_check.setObjectName("ghostButton")
+        self._btn_check.setToolTip("运行 basalt config check，检查当前配置 / validate the current config")
+        row.addWidget(self._btn_doctor)
+        row.addWidget(self._btn_check)
+        row.addStretch(1)
+        layout_body.addLayout(row)
+        self._output = QPlainTextEdit()
+        self._output.setObjectName("console")
+        self._output.setReadOnly(True)
+        self._output.setMaximumBlockCount(2000)
+        self._output.setMinimumHeight(320)
+        layout_body.addWidget(self._output, 1)
+        root.addWidget(card, 1)
+        self._btn_doctor.clicked.connect(self._doctor)
+        self._btn_check.clicked.connect(self._check_config)
+        self._probe_cache: tuple = (0.0, False)
+        self._probe_busy = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(2000)
+        self._timer.timeout.connect(self._refresh_enabled)
+        self._timer.start()
+        self._refresh_enabled()
+
+    def append(self, text: str) -> None:
+        """供外部（如状态页重启失败信息）追加输出 / external append sink."""
+        self._output.appendPlainText(text)
+
+    def _probe_running(self) -> bool:
+        """健康探针异步化：UI 只读缓存，后台线程探测，避免阻塞卡顿。
+        Async health probe: UI reads cache only; worker thread probes."""
+        if self._ctrl.state in (ServerState.STARTING, ServerState.RUNNING):
+            return True
+        ts, val = self._probe_cache
+        if not self._probe_busy and time.time() - ts >= 2.0:
+            self._probe_busy = True
+            run_async(lambda w: self._probe_task(),
+                      lambda ok: self._set_probe(ok),
+                      lambda err: self._set_probe(False),
+                      self._threads)
+        return val
+
+    def _probe_task(self):
+        try:
+            snap = probe(health_url(self._ctrl.host, self._ctrl.port), timeout=0.8)
+            return bool(getattr(snap, "reachable", False))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _set_probe(self, ok) -> None:
+        self._probe_cache = (time.time(), bool(ok))
+        self._probe_busy = False
+
+    def _refresh_enabled(self) -> None:
+        running = self._probe_running()
+        self._btn_doctor.setEnabled(not running)
+        self._btn_check.setEnabled(not running)
 
     def _doctor(self) -> None:
         self._output.appendPlainText("--- doctor ---")
@@ -621,10 +695,8 @@ class ConfigPanel(QWidget):
         btn_reload.clicked.connect(self.reload)
         btn_save.clicked.connect(self.save)
         self._model_list.currentRowChanged.connect(lambda _i: self._rebuild_entry_form())
-        self._drift_timer = QTimer(self)
-        self._drift_timer.setInterval(3000)
-        self._drift_timer.timeout.connect(self._refresh_drift)
-        self._drift_timer.start()
+        # 外部配置改动不再周期轮询；下次启动器启动时读取。
+        # External config changes are no longer polled; picked up on next launcher start.
         self.reload()
 
     # ---- 数据装载 / data loading ----
@@ -653,6 +725,7 @@ class ConfigPanel(QWidget):
         self._status_label.setText("已加载 / loaded: " + str(self._store.path))
         self._path_label.setText("引用配置 / using: " + str(self._store.path))
         self._dirty = False
+        self._check_drift()
         try:
             self._loaded_hash = self._store.file_hash()
         except Exception:  # noqa: BLE001
@@ -886,7 +959,7 @@ class ConfigPanel(QWidget):
         if result.ok and self._ctrl.state in (ServerState.STARTING, ServerState.RUNNING):
             text += "。basalt 正在运行：重启后生效 / restart basalt to apply"
         self._status_label.setText(text)
-        self._refresh_drift()
+        self._check_drift()
 
     def _set_simple_mode(self, show_all: bool) -> None:
         """简视 ↔ 全量切换：重建三块表单；隐藏字段仍保留取值，保存不丢数据。
@@ -898,23 +971,13 @@ class ConfigPanel(QWidget):
         self._rebuild_engine_form(data.get("engine") or {})
         self._rebuild_entry_form()
 
-    def _refresh_drift(self) -> None:
+    def _check_drift(self) -> None:
+        """drift 横幅仅显式事件（装载/保存）时评估；外部改动下次启动时读取。
+        Drift banner evaluated on explicit events (load/save) only."""
         try:
             drifted = self._store.drift()
         except Exception:  # noqa: BLE001
             drifted = False
-        # 文件被外部改动且面板无未保存编辑时自动重载 / auto reload external change when clean
-        try:
-            cur = self._store.file_hash()
-        except Exception:  # noqa: BLE001
-            cur = None
-        if cur != self._loaded_hash:
-            if not self._dirty:
-                self.reload()
-            else:
-                self._status_label.setText(
-                    "配置文件被外部修改；面板有未保存编辑，请先保存或重载 / "
-                    "file changed externally; unsaved edits present")
         self._drift_banner.setVisible(drifted)
 
 
@@ -1172,6 +1235,16 @@ class SettingsPanel(QWidget):
         self._spin_poll.setSuffix(" 秒 / sec")
         self._spin_poll.valueChanged.connect(lambda v: settings.set("poll_interval_sec", v))
         form.addRow(QLabel("健康轮询间隔（下次启动生效）/ poll interval:"), self._spin_poll)
+        # 引擎指标轮询间隔：固定单选，立即生效 / engine poll: fixed choices, immediate
+        self._combo_engine = QComboBox()
+        for _v in (1, 3, 5, 15, 30, 60):
+            self._combo_engine.addItem(f"{_v}s", _v)
+        _cur = int(settings.get("engine_poll_interval_sec") or 3)
+        self._combo_engine.setCurrentIndex(max(self._combo_engine.findData(_cur), 0))
+        self._combo_engine.currentIndexChanged.connect(
+            lambda _i: settings.set(
+                "engine_poll_interval_sec", self._combo_engine.currentData()))
+        form.addRow(QLabel("引擎指标轮询间隔 / engine metrics poll:"), self._combo_engine)
         behavior_layout.addLayout(form)
         root.addWidget(behavior_card)
         root.addStretch(1)
@@ -1469,6 +1542,7 @@ class MainWindow(QWidget):
         ("更新 / Update", "update", "从 GitHub 官方发布获取新版本 / Official stable releases from GitHub"),
         ("设置 / Settings", "settings", "安装目录、退出策略与轮询参数 / Install root, quit policy and polling"),
         ("日志 / Log", "log", "启动器运行日志 / Launcher application log"),
+        ("自检 / Check", "check", "doctor、config check 及其输出 / doctor, config check and their output"),
     )
 
     def __init__(self, layout, store, index, ctrl, app_state, settings, ring, bridge, schedule,
@@ -1504,14 +1578,16 @@ class MainWindow(QWidget):
         content_layout.addWidget(self._page_title)
         content_layout.addWidget(self._page_subtitle)
 
-        self.status_panel = StatusPanel(ctrl, layout, store)
+        self.status_panel = StatusPanel(ctrl, layout, store, settings)
+        self.check_panel = CheckPanel(ctrl)
+        self.status_panel._output_sink = self.check_panel.append
         self.config_panel = ConfigPanel(store, index, ctrl)
         self.update_panel = UpdatePanel(layout, app_state, ctrl, schedule)
         self.settings_panel = SettingsPanel(settings, layout, ctrl=ctrl, on_restart=on_restart)
         self.log_panel = LogPanel(ring, ctrl)
         self._stack = QStackedWidget()
         for panel in (self.status_panel, self.config_panel, self.update_panel,
-                      self.settings_panel, self.log_panel):
+                      self.settings_panel, self.log_panel, self.check_panel):
             self._stack.addWidget(panel)
         content_layout.addWidget(self._stack, 1)
         outer.addWidget(content, 1)

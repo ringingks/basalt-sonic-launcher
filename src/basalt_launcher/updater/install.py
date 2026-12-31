@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+
+from ..core.nospawn import no_console_kwargs
 import sys
 import tarfile
 import zipfile
@@ -142,7 +144,8 @@ class Installer:
             return None
         try:
             proc = subprocess.run([str(exe)] + args, capture_output=True,
-                                  timeout=120, cwd=str(staging))
+                                  timeout=120, cwd=str(staging),
+                                  **no_console_kwargs())
             return proc.returncode
         except (subprocess.TimeoutExpired, OSError):
             return None

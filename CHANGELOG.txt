@@ -4,6 +4,84 @@ Basalt Launcher 版本变更记录 / CHANGELOG
 说明：v0.2.4 ~ v0.2.6 当时按 Master 要求只打包验证、未提交，
 于 v0.2.6 提交时统一入库；各版变更分列如下。
 
+## v0.3.3.5（2026-12-31）
+
+- 内存/显存解析最优先读真机 hardware 快照：hardware.ram_used/ram_total（内存）、
+  hardware.mem_used/mem_total（显存），字节口径自适应归一；machine.*/名字定位/
+  启发式降为回退链。
+
+## v0.3.3.4（2026-12-31）
+
+- 移除配置中心 3s 漂移轮询与外部改动自动重载：外部修改 basalt 配置文件后，
+  下次启动器启动时读取生效；drift 横幅改为装载/保存时评估。
+
+## v0.3.3.3（2026-12-31）
+
+- 引擎指标轮询间隔改设置驱动：设置页新增固定单选（1/3/5/15/30/60s，默认 3s，
+  立即生效）；面板标题动态显示当前间隔，消除「标题 5s 实际 3s」不一致。
+- 内存/显存解析优先 basalt 真实 schema：machine.ram.{used,total}_gib 与
+  machine.gpu.{used,total}_mib（ram 为 None 时回退名字定位）。
+- 引擎指标改为 basalt 正常运行 15s 后开始轮询。
+- 卡顿修复：状态/自检/引擎三处健康探针由 UI 线程同步改为后台线程 + 2s 缓存
+  （UI 只读缓存），消除每 2-3s 一次的主线程阻塞。
+
+## v0.3.3.2（2026-12-31）
+
+- 内存/显存解析改**名字定位隔离**：ram/memory/mem 键下字典供内存、gpu/vram/card 供
+  显存，二者互不串扰；回退启发式加护栏（含 gpu/vram 的路径不得喂内存桶），
+  修复真机内存条错显显存值。单位后缀 gib/bytes/mib 自适应。
+
+## v0.3.3.1（2026-12-31）
+
+- 内存/显存解析改递归定位 ram/gpu 字典（任意嵌套层），修复真机上内存条显示显存数、
+  真实内存不显示的问题；显存 MiB→GB 归一不变。
+- 自检页移至导航末位；PAGES 与栈索引对齐（修复配置中心错位显示自检页）。
+- 引擎指标面板常驻显示（不再等 basalt 运行后才出现）；basalt 正常运行 6s 后
+  才开始轮询；轮询间隔 5s→3s。
+
+## v0.3.3（2026-12-31）
+
+- 依 basalt 仓库 serve/service_status.py 的真实 schema 钉死字段：解码=live.tok_s、
+  预填充=live.prefill_tok_s_mean、槽位=live.slots.active、专家=engine.expert_total
+  （计数显示，撤掉无真数据源的六角热格）、内存=ram.{used,total}_gib、
+  显存=gpu.{used,total}_mib（MiB→GB）；旧键名模式降为回退启发式。
+
+## v0.3.2（2026-12-31）
+
+- 新增「自检 / Check」导航页：doctor、config check 按钮与检查输出自状态页迁出；
+  状态页重启失败信息经输出槽改投自检页。
+- 内存与显存条统一改读 basalt api/state/stream（不再本地查询、不再 nvidia-smi）；
+  未上报时显 N/A。删除 system_mem_gb 及其测试。
+- 引擎指标修复：解码/prefill/专家改从 api/state/stream 事件解析（此前误轮询
+  /api/stats 404 导致全「—」）；parse_webui_stats 改递归键名模式匹配 + 形态归一
+  （bool→百分比、比例→百分比）。
+
+## v0.3.1.1（2026-12-31）
+
+- 显存数据源改为 basalt 自带 api/state/stream（webui_stats.fetch_system_state，
+  键名模式递归匹配 + 单位自适应 GB），不再调用 nvidia-smi；删除
+  process_vram_mb / vram_totals_gb 及其测试；接口未上报时显存显 N/A，
+  内存缺失时退回本地系统读数。
+
+## v0.3.1（2026-12-31）
+
+- 修复轮询期闪出命令窗口：Windows 冻结版为无控制台进程，轮询/停服/doctor/
+  安装路径的子进程（nvidia-smi、taskkill、basalt 工具调用、安装器）原先未传
+  CREATE_NO_WINDOW，子控制台闪现；新增 core/nospawn.py 统一注入该标志，
+  五处调用点接入，其他平台不受影响。
+- 版本号定为 0.3.1。
+
+## v0.3.0.1（2026-12-30）
+
+- 状态页新增引擎指标面板（basalt webui 风格：近黑底 #0D1117、等宽字体、解码/
+  预填充/专家三栏、六角热格与 sparkline），轮询 webui 统计接口 5s；接口不可达
+  或字段缺失时软显示「—」并在脚注说明；未运行时面板隐藏。
+- 状态主卡右列改为内存/显存两根单段已用条（已用=含 basalt 的全量已用，空轨=余量），
+  节奏 5s/10s；磁盘占用项撤下（按要求暂只关注内存与显存）。
+- core/metrics.py 增 system_mem_gb / vram_totals_gb；新增 core/webui_stats.py
+  （字段候选名归一化 + JSON 拉取）；统计地址默认 http://127.0.0.1:<port>/api/stats，
+  可经 app_state 的 webui_stats_url 覆盖（接口 schema 未定，字段名走候选列表）。
+
 ## v0.3.0（2026-12-30，进行中 / in progress）
 
 - 状态主卡新增指标行：basalt 进程内存（Mem）、显存（VRAM，仅 NVIDIA 经
